@@ -1,0 +1,183 @@
+use std::fmt;
+use std::str::FromStr;
+
+/// Lifecycle state of a task, as shown in the dashboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Status {
+    /// Pane created, agent not yet reported in.
+    Starting,
+    /// Agent is working on a turn.
+    Running,
+    /// Agent is blocked on the user (permission prompt, question).
+    Waiting,
+    /// Agent finished its turn and is waiting for the next prompt.
+    Idle,
+    /// Agent process exited; the pane may still be open on a shell.
+    Exited,
+    /// Pane disappeared without the agent reporting an exit.
+    Killed,
+}
+
+impl Status {
+    pub const ALL: [Status; 6] = [
+        Status::Starting,
+        Status::Running,
+        Status::Waiting,
+        Status::Idle,
+        Status::Exited,
+        Status::Killed,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Starting => "starting",
+            Status::Running => "running",
+            Status::Waiting => "waiting",
+            Status::Idle => "idle",
+            Status::Exited => "exited",
+            Status::Killed => "killed",
+        }
+    }
+
+    /// Whether the agent process is (believed to be) still alive.
+    pub fn is_live(self) -> bool {
+        matches!(
+            self,
+            Status::Starting | Status::Running | Status::Waiting | Status::Idle
+        )
+    }
+}
+
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Status {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Status::ALL
+            .into_iter()
+            .find(|status| status.as_str() == s)
+            .ok_or_else(|| format!("unknown status `{s}`"))
+    }
+}
+
+/// A task row: one agent running in one directory in one tmux pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Task {
+    /// Internal identity, assigned by SQLite.
+    pub id: i64,
+    /// Stable name for paths, branches and tmux windows (`survey-hnsw-12`).
+    pub handle: String,
+    /// Editable display name; `None` shows the handle.
+    pub title: Option<String>,
+    pub project: Option<String>,
+    pub agent: String,
+    /// Working directory the agent runs in (worktree or scratch dir).
+    pub dir: String,
+    /// synto's own per-task directory (prompt, outputs, agent settings).
+    pub task_dir: String,
+    pub repo: Option<String>,
+    pub branch: Option<String>,
+    pub base_ref: Option<String>,
+    pub tmux_window: Option<String>,
+    pub tmux_pane: Option<String>,
+    /// Identity of the tmux server holding the pane (`None` for tasks from
+    /// before synto recorded it).
+    pub tmux_server: Option<String>,
+    pub status: Status,
+    pub exit_code: Option<i64>,
+    pub session_id: Option<String>,
+    pub transcript_path: Option<String>,
+    pub parent_id: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl Task {
+    /// What to show for the task: its title, else its handle.
+    pub fn name(&self) -> &str {
+        self.title.as_deref().unwrap_or(&self.handle)
+    }
+}
+
+/// How a new task's handle is chosen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandleSpec {
+    /// Use exactly this handle.
+    Exact(String),
+    /// `<prefix>-<id>`, e.g. `survey-hnsw-12`.
+    Prefix(String),
+}
+
+impl Default for HandleSpec {
+    fn default() -> Self {
+        HandleSpec::Prefix("task".to_owned())
+    }
+}
+
+/// Fields supplied when creating a task. Its directory is recorded later with
+/// [`crate::Store::set_location`], once the handle is known.
+#[derive(Debug, Clone, Default)]
+pub struct NewTask {
+    pub handle: HandleSpec,
+    pub title: Option<String>,
+    pub project: Option<String>,
+    pub agent: String,
+    pub session_id: Option<String>,
+    pub parent_id: Option<i64>,
+}
+
+/// Where a task runs.
+#[derive(Debug, Clone, Default)]
+pub struct Location {
+    pub dir: String,
+    pub task_dir: String,
+    pub repo: Option<String>,
+    pub branch: Option<String>,
+    pub base_ref: Option<String>,
+}
+
+/// A pull request recorded for a task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pr {
+    pub task_id: i64,
+    pub url: String,
+    /// `host/owner/name`.
+    pub repo: String,
+    pub number: i64,
+    pub title: Option<String>,
+    /// `OPEN`, `MERGED` or `CLOSED`, once fetched.
+    pub state: Option<String>,
+    /// `passing`, `failing`, `pending`, or `None` without checks.
+    pub checks: Option<String>,
+    pub found_at: i64,
+}
+
+/// One entry of a task's append-only event log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Event {
+    pub id: i64,
+    pub task_id: i64,
+    pub ts: i64,
+    /// Who produced the event: `hook`, `synto`, `user`.
+    pub source: String,
+    pub kind: String,
+    pub payload: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_round_trips_through_str() {
+        for status in Status::ALL {
+            assert_eq!(status.as_str().parse::<Status>(), Ok(status));
+        }
+        assert!("bogus".parse::<Status>().is_err());
+    }
+}

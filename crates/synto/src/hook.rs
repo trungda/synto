@@ -1,0 +1,53 @@
+//! `synto hook <event>`: the callback agents' hooks invoke.
+
+use std::io::{IsTerminal, Read, Write};
+use std::path::PathBuf;
+
+use synto_core::hook::{self, HookEvent};
+use synto_core::ops::TASK_ENV;
+use synto_core::paths::Home;
+use synto_store::Store;
+
+/// Applies the event and swallows every error into `hook.log`. `task` and
+/// `home` come from the hook command line when synto wrote it; the environment
+/// is only a fallback, since agent sandboxes may strip it.
+pub fn run(event: &str, code: Option<i64>, task: Option<String>, home: Option<PathBuf>) {
+    let Some(task_key) = task.or_else(|| std::env::var(TASK_ENV).ok()) else {
+        // Not a synto-launched agent.
+        return;
+    };
+    let home = match home {
+        Some(root) => Home::at(root),
+        None => {
+            let Ok(home) = Home::discover() else {
+                return;
+            };
+            home
+        }
+    };
+    if let Err(err) = apply(&home, &task_key, event, code) {
+        log(&home, &format!("{task_key} {event}: {err:#}"));
+    }
+}
+
+fn apply(home: &Home, task_key: &str, event: &str, code: Option<i64>) -> anyhow::Result<()> {
+    let event: HookEvent = event.parse().map_err(anyhow::Error::msg)?;
+    let mut payload = String::new();
+    if !std::io::stdin().is_terminal() {
+        std::io::stdin().read_to_string(&mut payload)?;
+    }
+    let store = Store::open(&home.db())?;
+    hook::apply(&store, task_key, event, &payload, code)?;
+    Ok(())
+}
+
+fn log(home: &Home, line: &str) {
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(home.hook_log())
+    else {
+        return;
+    };
+    let _ = writeln!(file, "{} {line}", synto_store::now_millis());
+}

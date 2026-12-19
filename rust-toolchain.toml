@@ -1,0 +1,5 @@
+# See https://rust-lang.github.io/rustup/overrides.html#the-toolchain-file
+
+[toolchain]
+channel = "1.100.1"
+components = ["cargo", "clippy", "rust-analyzer", "rust-std", "rustc", "rustfmt"]

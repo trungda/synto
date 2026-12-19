@@ -1,0 +1,1452 @@
+//! Task operations shared by the CLI and the TUI.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use synto_mux::{Mux, PaneInfo, PaneRef, SpawnSpec, Tmux};
+use synto_store::{HandleSpec, Location, NewTask, Status, Store, Task};
+
+use crate::agent::{LaunchContext, LaunchMode, agent_command, pane_command, reports_status};
+use crate::config::{AgentConfig, AgentKind, Config};
+use crate::error::IoContext;
+use crate::paths::{Home, outputs_dir};
+use crate::pr::PrRef;
+use crate::shell::quote;
+use crate::{Error, Result, claude, worktree};
+
+/// Environment variable holding the numeric id of the task an agent process
+/// belongs to.
+pub const TASK_ENV: &str = "SYNTO_TASK";
+
+/// tmux window that runs the dashboard.
+pub const DASHBOARD_WINDOW: &str = "dash";
+
+/// Shell command that runs the dashboard against synto home `root`.
+pub fn dashboard_command(exe: &Path, root: &Path) -> String {
+    format!(
+        "SYNTO_HOME={} {} tui",
+        quote(&root.to_string_lossy()),
+        quote(&exe.to_string_lossy())
+    )
+}
+
+const PROMPT_FILE: &str = "prompt.md";
+const SYSTEM_PROMPT_FILE: &str = "system-prompt.md";
+const CLAUDE_SETTINGS_FILE: &str = "claude-settings.json";
+/// Project-local Claude settings, relative to the agent's directory.
+const CLAUDE_LOCAL_SETTINGS_FILE: &str = ".claude/settings.local.json";
+
+/// Where [`Synto::open_editor`] opened the editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Opened {
+    /// A terminal editor, in a new window of synto's session.
+    Window(PaneRef),
+    /// A GUI editor, launched in the background.
+    Background,
+}
+
+/// Everything is optional: a task can be started from just a prompt.
+#[derive(Debug, Clone, Default)]
+pub struct NewTaskRequest {
+    pub prompt: Option<String>,
+    /// Display name; defaults to the prompt's first line.
+    pub title: Option<String>,
+    /// Exact handle; defaults to a slug of the title plus the id
+    /// (`survey-hnsw-12`).
+    pub handle: Option<String>,
+    /// Agent name from the config; `None` uses `default_agent`.
+    pub agent: Option<String>,
+    /// Repository to create a worktree from; `None` runs in a scratch dir.
+    pub repo: Option<PathBuf>,
+    /// Worktree branch; defaults to `synto/<handle>`.
+    pub branch: Option<String>,
+    /// Commit the worktree branch starts from; defaults to the repo's `HEAD`.
+    pub base: Option<String>,
+    pub project: Option<String>,
+    /// Parent task, by id or handle.
+    pub parent: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RemoveOptions {
+    /// Remove even if the agent is running or the worktree is dirty.
+    pub force: bool,
+    /// Also delete the task's git branch.
+    pub delete_branch: bool,
+}
+
+pub struct Synto<M: Mux = Tmux> {
+    pub home: Home,
+    pub config: Config,
+    pub store: Store,
+    pub mux: M,
+    /// Claude Code's config directory, where transcripts live.
+    pub claude_dir: Option<PathBuf>,
+    exe: PathBuf,
+}
+
+impl Synto<Tmux> {
+    /// Opens synto's home (creating it and a default config on first use).
+    pub fn open() -> Result<Self> {
+        let home = Home::discover()?;
+        std::fs::create_dir_all(home.root())
+            .context(|| format!("create {}", home.root().display()))?;
+        let config = Config::load_or_init(&home.config())?;
+        let store = Store::open(&home.db())?;
+        let exe = std::env::current_exe()
+            .and_then(|exe| exe.canonicalize())
+            .context(|| "locate the synto binary".to_owned())?;
+        let mux = Tmux::new(config.tmux.socket.clone(), config.tmux.session.clone())
+            .with_first_window(DASHBOARD_WINDOW, dashboard_command(&exe, home.root()));
+        Ok(Synto::with_parts(home, config, store, mux, exe))
+    }
+}
+
+impl<M: Mux> Synto<M> {
+    pub fn with_parts(home: Home, config: Config, store: Store, mux: M, exe: PathBuf) -> Self {
+        Synto {
+            home,
+            config,
+            store,
+            mux,
+            claude_dir: claude::config_dir(),
+            exe,
+        }
+    }
+
+    /// The task's Claude transcript: as reported by its hooks, else looked up
+    /// by session id.
+    pub fn transcript(&self, task: &Task) -> Option<PathBuf> {
+        if let Some(path) = &task.transcript_path {
+            return Some(PathBuf::from(path));
+        }
+        claude::find_transcript(self.claude_dir.as_deref()?, task.session_id.as_deref()?)
+    }
+
+    pub fn new_task(&self, req: NewTaskRequest) -> Result<Task> {
+        if let Some(handle) = &req.handle {
+            validate_handle(handle)?;
+        }
+        let agent_name = req
+            .agent
+            .clone()
+            .unwrap_or_else(|| self.config.default_agent.clone());
+        let agent = self.config.agent(&agent_name)?.clone();
+        let parent = match &req.parent {
+            Some(parent) => Some(self.store.find(parent)?),
+            None => None,
+        };
+        self.check_limits(parent.as_ref())?;
+        let repo = match &req.repo {
+            Some(repo) => Some(worktree::repo_root(repo)?),
+            None => None,
+        };
+
+        let title = req
+            .title
+            .clone()
+            .or_else(|| req.prompt.as_deref().and_then(default_title));
+        let handle = match &req.handle {
+            Some(handle) => HandleSpec::Exact(handle.clone()),
+            None => HandleSpec::Prefix(slugify(title.as_deref().unwrap_or_default())),
+        };
+        let project = req
+            .project
+            .clone()
+            .or_else(|| parent.as_ref().and_then(|p| p.project.clone()))
+            .or_else(|| repo.as_deref().map(dir_name));
+        let session_id = (agent.kind == AgentKind::Claude && agent.session_id)
+            .then(|| uuid::Uuid::new_v4().to_string());
+        let task = self.store.insert_task(&NewTask {
+            handle,
+            title,
+            project,
+            agent: agent_name,
+            session_id,
+            parent_id: parent.map(|p| p.id),
+        })?;
+
+        let mut created = Created::default();
+        let result = self.create(&task, &req, repo.as_deref(), &agent, &mut created);
+        if result.is_err() {
+            created.undo();
+            let _ = self.store.delete_task(task.id);
+        }
+        result
+    }
+
+    fn create(
+        &self,
+        task: &Task,
+        req: &NewTaskRequest,
+        repo: Option<&Path>,
+        agent: &AgentConfig,
+        created: &mut Created,
+    ) -> Result<Task> {
+        let task_dir = self.home.task_dir(&task.handle);
+        if task_dir.exists() {
+            return Err(Error::Invalid(format!(
+                "{} already exists (left over from an earlier task?)",
+                task_dir.display()
+            )));
+        }
+        let outputs = outputs_dir(&task_dir);
+        create_dir(&outputs)?;
+        created.task_dir = Some(task_dir.clone());
+
+        let location = match repo {
+            Some(root) => {
+                let base = worktree::resolve(root, req.base.as_deref().unwrap_or("HEAD"))?;
+                let branch = req
+                    .branch
+                    .clone()
+                    .unwrap_or_else(|| format!("synto/{}", task.handle));
+                let path = self.home.worktree(&dir_name(root), &task.handle);
+                if let Some(parent) = path.parent() {
+                    create_dir(parent)?;
+                }
+                worktree::add(root, &path, &branch, &base)?;
+                created.worktree = Some((root.to_path_buf(), path.clone(), branch.clone()));
+                Location {
+                    dir: path_string(&path),
+                    task_dir: path_string(&task_dir),
+                    repo: Some(path_string(root)),
+                    branch: Some(branch),
+                    base_ref: Some(base),
+                }
+            }
+            None => {
+                let work = task_dir.join("work");
+                create_dir(&work)?;
+                Location {
+                    dir: path_string(&work),
+                    task_dir: path_string(&task_dir),
+                    ..Default::default()
+                }
+            }
+        };
+        self.store.set_location(task.id, &location)?;
+
+        let prompt_file = match &req.prompt {
+            Some(prompt) => Some(write_file(&task_dir.join(PROMPT_FILE), prompt)?),
+            None => None,
+        };
+        let system_prompt_file = write_file(
+            &task_dir.join(SYSTEM_PROMPT_FILE),
+            &system_prompt(&task.handle, &outputs),
+        )?;
+        let settings_file = match agent.kind {
+            AgentKind::Claude => Some(self.write_claude_settings(
+                task.id,
+                &task_dir,
+                Path::new(&location.dir),
+                location.repo.is_some(),
+            )?),
+            AgentKind::Generic => None,
+        };
+
+        let ctx = LaunchContext {
+            task_id: &task.handle,
+            task_dir: &task_dir,
+            outputs_dir: &outputs,
+            prompt_file: prompt_file.as_deref(),
+            system_prompt_file: Some(&system_prompt_file),
+            settings_file: settings_file.as_deref(),
+            session_id: task.session_id.as_deref(),
+            synto_exe: &self.exe,
+        };
+        self.launch(
+            task,
+            agent,
+            Path::new(&location.dir),
+            &ctx,
+            LaunchMode::Start,
+        )?;
+        self.store.record_event(task.id, "synto", "created", None)?;
+        Ok(self.store.require_task(task.id)?)
+    }
+
+    /// Writes Claude's hook settings to the task dir (passed with `--settings`)
+    /// and to the agent dir's `.claude/settings.local.json`. Wrappers such as
+    /// declawd pass their own `--settings`, which replaces synto's; project
+    /// settings are merged instead, so the hooks load either way (Claude
+    /// dedupes identical hook commands). A local settings file synto didn't
+    /// write is left alone.
+    fn write_claude_settings(
+        &self,
+        task_id: i64,
+        task_dir: &Path,
+        dir: &Path,
+        in_repo: bool,
+    ) -> Result<PathBuf> {
+        let settings = serde_json::to_string_pretty(&claude::settings_json(
+            &self.exe,
+            self.home.root(),
+            task_id,
+        ))
+        .unwrap_or_default();
+        let local = dir.join(CLAUDE_LOCAL_SETTINGS_FILE);
+        let ours = match std::fs::read_to_string(&local) {
+            Ok(text) => claude::is_synto_settings(&text),
+            Err(_) => !local.exists(),
+        };
+        if ours {
+            if in_repo {
+                worktree::exclude(dir, &format!("/{CLAUDE_LOCAL_SETTINGS_FILE}"))?;
+            }
+            if let Some(parent) = local.parent() {
+                create_dir(parent)?;
+            }
+            write_file(&local, &settings)?;
+        }
+        write_file(&task_dir.join(CLAUDE_SETTINGS_FILE), &settings)
+    }
+
+    fn launch(
+        &self,
+        task: &Task,
+        agent: &AgentConfig,
+        dir: &Path,
+        ctx: &LaunchContext<'_>,
+        mode: LaunchMode,
+    ) -> Result<PaneRef> {
+        let command = pane_command(&agent_command(agent, ctx, mode), ctx);
+        let mut env = vec![
+            (TASK_ENV.to_owned(), task.id.to_string()),
+            ("SYNTO_HOME".to_owned(), path_string(self.home.root())),
+            ("SYNTO_OUTPUTS".to_owned(), path_string(ctx.outputs_dir)),
+        ];
+        if let Ok(path) = std::env::var("PATH") {
+            env.push(("PATH".to_owned(), path));
+        }
+        let pane = self.mux.spawn(&SpawnSpec {
+            name: &task.handle,
+            dir,
+            command: &command,
+            env: &env,
+        })?;
+        let server = self.mux.server_id()?;
+        self.store
+            .set_tmux(task.id, &pane.window, &pane.pane, server.as_deref())?;
+        let status = if reports_status(agent) {
+            Status::Starting
+        } else {
+            Status::Running
+        };
+        self.store.set_status(task.id, status, None)?;
+        Ok(pane)
+    }
+
+    fn check_limits(&self, parent: Option<&Task>) -> Result<()> {
+        let tasks = self.store.list_tasks()?;
+        let limits = &self.config.limits;
+        let running = tasks.iter().filter(|t| t.status.is_live()).count();
+        if running >= limits.max_running {
+            return Err(Error::Invalid(format!(
+                "{running} tasks are running (limits.max_running = {})",
+                limits.max_running
+            )));
+        }
+        let Some(parent) = parent else {
+            return Ok(());
+        };
+        let by_id: HashMap<_, _> = tasks.iter().map(|t| (t.id, t)).collect();
+        let mut depth = 1;
+        let mut cursor = parent.parent_id;
+        while let Some(id) = cursor {
+            depth += 1;
+            cursor = by_id.get(&id).and_then(|t| t.parent_id);
+        }
+        if depth > limits.max_depth {
+            return Err(Error::Invalid(format!(
+                "task would be {depth} levels deep (limits.max_depth = {})",
+                limits.max_depth
+            )));
+        }
+        let children = tasks
+            .iter()
+            .filter(|t| t.parent_id == Some(parent.id) && t.status.is_live())
+            .count();
+        if children >= limits.max_children {
+            return Err(Error::Invalid(format!(
+                "`{}` already has {children} running children (limits.max_children = {})",
+                parent.handle, limits.max_children
+            )));
+        }
+        Ok(())
+    }
+
+    /// Brings stored statuses in line with the panes that actually exist.
+    pub fn reconcile(&self) -> Result<()> {
+        let live = self.live_panes()?;
+        for task in self.store.list_tasks()? {
+            if !task.status.is_live() || task.tmux_pane.is_none() {
+                continue;
+            }
+            let pane = live.get(&task);
+            // Tasks from before servers were recorded adopt the current one.
+            if let (Some(_), None, Some(server)) = (pane, &task.tmux_server, &live.server) {
+                self.store.set_tmux_server(task.id, server)?;
+            }
+            match pane {
+                Some(pane) if !pane.dead => self.status_from_transcript(&task)?,
+                None => {
+                    self.store.set_status(task.id, Status::Killed, None)?;
+                    self.store
+                        .record_event(task.id, "synto", "pane-gone", None)?;
+                }
+                Some(pane) if pane.dead => {
+                    self.store.set_status(task.id, Status::Exited, None)?;
+                    self.store
+                        .record_event(task.id, "synto", "pane-dead", None)?;
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Status fallback for Claude tasks whose hooks never reported in (they
+    /// set the transcript path on session start): idle or running, from the
+    /// end of the transcript found by session id. Hooks stay authoritative
+    /// whenever they work.
+    fn status_from_transcript(&self, task: &Task) -> Result<()> {
+        let claude = self
+            .config
+            .agents
+            .get(&task.agent)
+            .is_some_and(|agent| agent.kind == AgentKind::Claude);
+        if !claude || task.transcript_path.is_some() {
+            return Ok(());
+        }
+        let Some(working) = self
+            .transcript(task)
+            .and_then(|transcript| claude::is_working(&transcript))
+        else {
+            return Ok(());
+        };
+        let status = if working {
+            Status::Running
+        } else {
+            Status::Idle
+        };
+        if status != task.status {
+            self.store.set_status(task.id, status, task.exit_code)?;
+            self.store
+                .record_event(task.id, "transcript", status.as_str(), None)?;
+        }
+        Ok(())
+    }
+
+    /// Reconciles, then returns all tasks oldest first.
+    pub fn tasks(&self) -> Result<Vec<Task>> {
+        self.reconcile()?;
+        Ok(self.store.list_tasks()?)
+    }
+
+    /// Looks a task up by numeric id or handle.
+    pub fn task(&self, key: &str) -> Result<Task> {
+        Ok(self.store.find(key)?)
+    }
+
+    /// Sets (or with `None`, clears) the task's display name.
+    pub fn rename(&self, key: &str, title: Option<&str>) -> Result<Task> {
+        let task = self.task(key)?;
+        let title = title.map(str::trim).filter(|t| !t.is_empty());
+        self.store.set_title(task.id, title)?;
+        Ok(self.store.require_task(task.id)?)
+    }
+
+    /// The task's pane, if it still exists.
+    pub fn pane(&self, task: &Task) -> Result<Option<PaneRef>> {
+        let (Some(window), Some(pane)) = (&task.tmux_window, &task.tmux_pane) else {
+            return Ok(None);
+        };
+        let exists = self.live_panes()?.get(task).is_some();
+        Ok(exists.then(|| PaneRef {
+            window: window.clone(),
+            pane: pane.clone(),
+        }))
+    }
+
+    /// Resumes every task whose pane disappeared without the user stopping it
+    /// (the tmux server died, e.g. a crash or reboot), oldest first. Tasks
+    /// stopped with `stop` stay stopped. Each result is paired with the task's
+    /// handle so one failure doesn't hide the rest.
+    pub fn resume_lost(&self) -> Result<Vec<(String, Result<Task>)>> {
+        self.reconcile()?;
+        let mut results = Vec::new();
+        for task in self.store.list_tasks()? {
+            if task.status != Status::Killed {
+                continue;
+            }
+            let lost = self
+                .store
+                .recent_events(task.id, 1)?
+                .first()
+                .is_some_and(|event| event.kind == "pane-gone");
+            if lost {
+                results.push((task.handle.clone(), self.resume(&task.handle)));
+            }
+        }
+        Ok(results)
+    }
+
+    fn require_pane(&self, task: &Task) -> Result<PaneRef> {
+        self.pane(task)?.ok_or_else(|| {
+            Error::Invalid(format!(
+                "task `{}` has no open pane (try `synto resume {}`)",
+                task.handle, task.handle
+            ))
+        })
+    }
+
+    pub fn capture(&self, task: &Task, lines: usize) -> Result<String> {
+        let pane = self.require_pane(task)?;
+        Ok(self.mux.capture(&pane.pane, lines)?)
+    }
+
+    /// Opens `dir` (one of `task`'s directories) in the configured editor: a
+    /// terminal editor in a new window named `edit/<handle>`, a GUI editor in
+    /// the background.
+    pub fn open_editor(&self, task: &Task, dir: &Path) -> Result<Opened> {
+        let (editor, terminal) = self.config.editor.resolve();
+        let command = format!("{editor} {}", quote(&path_string(dir)));
+        if terminal {
+            let env: Vec<(String, String)> = std::env::var("PATH")
+                .map(|path| ("PATH".to_owned(), path))
+                .into_iter()
+                .collect();
+            let pane = self.mux.spawn(&SpawnSpec {
+                name: &format!("edit/{}", task.handle),
+                dir,
+                command: &command,
+                env: &env,
+            })?;
+            return Ok(Opened::Window(pane));
+        }
+        // Backgrounded by the shell so a long-running GUI process is never
+        // left for synto to reap.
+        let status = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("{command} >/dev/null 2>&1 &"))
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .status()
+            .context(|| format!("run `{editor}`"))?;
+        if !status.success() {
+            return Err(Error::Invalid(format!("`{editor}` failed ({status})")));
+        }
+        Ok(Opened::Background)
+    }
+
+    /// Records PRs for a task; `true` if any was new.
+    pub fn record_prs(&self, task_id: i64, prs: &[PrRef]) -> Result<bool> {
+        let mut added = false;
+        for pr in prs {
+            added |= self.store.add_pr(task_id, &pr.url, &pr.repo, pr.number)?;
+        }
+        Ok(added)
+    }
+
+    /// Records the PR at `url` for task `key` (`synto pr add`).
+    pub fn add_pr(&self, key: &str, url: &str) -> Result<(Task, PrRef)> {
+        let task = self.task(key)?;
+        let pr = PrRef::parse(url).ok_or_else(|| {
+            Error::Invalid(format!(
+                "`{url}` is not a pull request URL (https://host/owner/repo/pull/N)"
+            ))
+        })?;
+        self.record_prs(task.id, std::slice::from_ref(&pr))?;
+        Ok((task, pr))
+    }
+
+    pub fn send(&self, key: &str, text: &str) -> Result<()> {
+        let task = self.task(key)?;
+        let pane = self.require_pane(&task)?;
+        self.mux.send_text(&pane, text)?;
+        self.store.record_event(task.id, "user", "message", None)?;
+        Ok(())
+    }
+
+    /// Kills the task's pane. The task, its directory and worktree stay.
+    pub fn stop(&self, key: &str) -> Result<()> {
+        let task = self.task(key)?;
+        if let Some(pane) = self.pane(&task)? {
+            self.mux.kill(&pane)?;
+        }
+        if task.status.is_live() {
+            self.store
+                .set_status(task.id, Status::Killed, task.exit_code)?;
+        }
+        self.store.record_event(task.id, "user", "stop", None)?;
+        Ok(())
+    }
+
+    /// Restarts the agent's conversation in a fresh pane. A task that is
+    /// still running is returned unchanged.
+    pub fn resume(&self, key: &str) -> Result<Task> {
+        let task = self.task(key)?;
+        let pane = self.pane(&task)?;
+        if task.status.is_live() && pane.is_some() {
+            return Ok(task);
+        }
+        if let Some(pane) = pane {
+            // The agent exited and only synto's fallback shell is left.
+            self.mux.kill(&pane)?;
+        }
+        let agent = self.config.agent(&task.agent)?.clone();
+        let task_dir = PathBuf::from(&task.task_dir);
+        let outputs = outputs_dir(&task_dir);
+        let settings = task_dir.join(CLAUDE_SETTINGS_FILE);
+        if agent.kind == AgentKind::Claude {
+            // Rewrite in case the synto binary moved since the task started.
+            self.write_claude_settings(
+                task.id,
+                &task_dir,
+                Path::new(&task.dir),
+                task.repo.is_some(),
+            )?;
+        }
+        let ctx = LaunchContext {
+            task_id: &task.handle,
+            task_dir: &task_dir,
+            outputs_dir: &outputs,
+            prompt_file: None,
+            system_prompt_file: None,
+            settings_file: (agent.kind == AgentKind::Claude).then_some(settings.as_path()),
+            session_id: task.session_id.as_deref(),
+            synto_exe: &self.exe,
+        };
+        self.launch(
+            &task,
+            &agent,
+            Path::new(&task.dir),
+            &ctx,
+            LaunchMode::Resume,
+        )?;
+        self.store.record_event(task.id, "user", "resume", None)?;
+        Ok(self.store.require_task(task.id)?)
+    }
+
+    /// Deletes the task: pane, worktree, synto's task directory and its row.
+    pub fn remove(&self, key: &str, opts: RemoveOptions) -> Result<()> {
+        let task = self.task(key)?;
+        let pane = self.pane(&task)?;
+        if task.status.is_live() && pane.is_some() && !opts.force {
+            return Err(Error::Invalid(format!(
+                "task `{}` is {}; stop it first or pass --force",
+                task.handle, task.status
+            )));
+        }
+        if let Some(pane) = pane {
+            self.mux.kill(&pane)?;
+        }
+        if let Some(repo) = &task.repo {
+            let dir = Path::new(&task.dir);
+            if dir.exists() {
+                worktree::remove(Path::new(repo), dir, opts.force)?;
+            }
+            if let (true, Some(branch)) = (opts.delete_branch, &task.branch) {
+                worktree::delete_branch(Path::new(repo), branch, opts.force)?;
+            }
+        }
+        let task_dir = Path::new(&task.task_dir);
+        if task_dir.starts_with(self.home.root()) && task_dir.exists() {
+            std::fs::remove_dir_all(task_dir)
+                .context(|| format!("remove {}", task_dir.display()))?;
+        }
+        self.store.delete_task(task.id)?;
+        Ok(())
+    }
+
+    /// Changes in the task's worktree since it was created.
+    pub fn diff(&self, key: &str) -> Result<String> {
+        let task = self.task(key)?;
+        let Some(base) = &task.base_ref else {
+            return Err(Error::Invalid(format!(
+                "task `{}` has no worktree",
+                task.handle
+            )));
+        };
+        worktree::diff(Path::new(&task.dir), base)
+    }
+
+    fn live_panes(&self) -> Result<LivePanes> {
+        Ok(LivePanes {
+            server: self.mux.server_id()?,
+            panes: self
+                .mux
+                .panes()?
+                .into_iter()
+                .map(|pane| (pane.pane.clone(), pane))
+                .collect(),
+        })
+    }
+}
+
+/// The current tmux server's panes, by pane id.
+struct LivePanes {
+    server: Option<String>,
+    panes: HashMap<String, PaneInfo>,
+}
+
+impl LivePanes {
+    /// The task's pane, unless it is gone or the id belongs to a pane of a
+    /// newer server (ids restart at `%0` with every server).
+    fn get(&self, task: &Task) -> Option<&PaneInfo> {
+        if let (Some(theirs), Some(ours)) = (&task.tmux_server, &self.server)
+            && theirs != ours
+        {
+            return None;
+        }
+        self.panes.get(task.tmux_pane.as_deref()?)
+    }
+}
+
+/// Files and worktrees created so far by `new_task`, undone if it fails.
+#[derive(Default)]
+struct Created {
+    task_dir: Option<PathBuf>,
+    worktree: Option<(PathBuf, PathBuf, String)>,
+}
+
+impl Created {
+    fn undo(&self) {
+        if let Some((repo, path, branch)) = &self.worktree {
+            let _ = worktree::remove(repo, path, true);
+            let _ = worktree::delete_branch(repo, branch, true);
+        }
+        if let Some(task_dir) = &self.task_dir {
+            let _ = std::fs::remove_dir_all(task_dir);
+        }
+    }
+}
+
+fn system_prompt(handle: &str, outputs: &Path) -> String {
+    format!(
+        "You are running as synto task `{handle}`; a human supervises many such tasks from the \
+         synto dashboard.\n\
+         - Write deliverables (reports, designs, reviews) to {outputs} (also in $SYNTO_OUTPUTS).\n\
+         - To delegate work to a separate agent the human can watch, run \
+         `synto new '<task description>'`; it prints the new task's handle. Add \
+         `--repo <path>` for a git worktree, `--agent <name>` to pick the agent. \
+         `synto wait <handle>` blocks until it stops, `synto path <handle> --outputs` prints \
+         its outputs directory and `synto ls` lists tasks. Prefer this over invoking other \
+         agent CLIs directly.\n\
+         - PRs you open with `gh pr create` are recorded for the human automatically; for a PR \
+         opened any other way, run `synto pr add <url>`.\n",
+        outputs = outputs.display()
+    )
+}
+
+/// Most words of `text` kept in a generated handle.
+const SLUG_WORDS: usize = 4;
+/// Longest generated handle prefix, in bytes.
+const SLUG_LEN: usize = 32;
+
+/// Handle prefix from free text: `"Survey HNSW-on-LSM designs"` ->
+/// `survey-hnsw-on-lsm`. Falls back to `task`.
+pub fn slugify(text: &str) -> String {
+    let mut slug = String::new();
+    let words = text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .take(SLUG_WORDS);
+    for word in words {
+        if !slug.is_empty() && slug.len() + 1 + word.len() > SLUG_LEN {
+            break;
+        }
+        if !slug.is_empty() {
+            slug.push('-');
+        }
+        slug.push_str(&word.to_ascii_lowercase());
+        slug.truncate(SLUG_LEN);
+    }
+    if slug.is_empty() {
+        "task".to_owned()
+    } else {
+        slug
+    }
+}
+
+/// Longest default title, in characters.
+const TITLE_LEN: usize = 80;
+
+/// The prompt's first non-empty line, shortened.
+pub fn default_title(prompt: &str) -> Option<String> {
+    let line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    if line.chars().count() <= TITLE_LEN {
+        return Some(line.to_owned());
+    }
+    let mut title: String = line.chars().take(TITLE_LEN - 1).collect();
+    title.push('…');
+    Some(title)
+}
+
+fn validate_handle(handle: &str) -> Result<()> {
+    let valid = !handle.is_empty()
+        && handle.len() <= 64
+        && handle.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && !handle.ends_with('/')
+        && !handle.contains("..")
+        && !handle.contains("//")
+        && !handle.bytes().all(|b| b.is_ascii_digit())
+        && handle
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c));
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::Invalid(format!(
+            "invalid handle `{handle}`: use letters, digits, `.`, `_`, `-` and `/` (max 64, \
+             not only digits)"
+        )))
+    }
+}
+
+fn dir_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "repo".to_owned())
+}
+
+fn create_dir(path: &Path) -> Result<()> {
+    std::fs::create_dir_all(path).context(|| format!("create {}", path.display()))
+}
+
+fn write_file(path: &Path, contents: &str) -> Result<PathBuf> {
+    std::fs::write(path, contents).context(|| format!("write {}", path.display()))?;
+    Ok(path.to_path_buf())
+}
+
+fn path_string(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::process::Command;
+
+    use synto_mux::MuxError;
+
+    use super::*;
+    use crate::config::{DEFAULT_CONFIG, EditorConfig};
+    use crate::worktree::tests::temp_repo;
+
+    /// (window name, dir, command, env) of one `spawn` call.
+    type Spawned = (String, PathBuf, String, Vec<(String, String)>);
+
+    #[derive(Default)]
+    struct FakeMux {
+        panes: RefCell<Vec<PaneInfo>>,
+        spawned: RefCell<Vec<Spawned>>,
+        sent: RefCell<Vec<(String, String)>>,
+        fail_spawn: bool,
+        /// Bumped to simulate the tmux server restarting.
+        server: std::cell::Cell<u32>,
+    }
+
+    impl Mux for FakeMux {
+        fn spawn(&self, spec: &SpawnSpec<'_>) -> synto_mux::Result<PaneRef> {
+            if self.fail_spawn {
+                return Err(MuxError::Failed {
+                    cmd: "tmux new-window".to_owned(),
+                    stderr: "boom".to_owned(),
+                });
+            }
+            let n = self.spawned.borrow().len();
+            self.spawned.borrow_mut().push((
+                spec.name.to_owned(),
+                spec.dir.to_path_buf(),
+                spec.command.to_owned(),
+                spec.env.to_vec(),
+            ));
+            let pane = PaneRef {
+                window: format!("@{n}"),
+                pane: format!("%{n}"),
+            };
+            self.panes.borrow_mut().push(PaneInfo {
+                window: pane.window.clone(),
+                pane: pane.pane.clone(),
+                dead: false,
+                current_command: "agent".to_owned(),
+            });
+            Ok(pane)
+        }
+
+        fn server_id(&self) -> synto_mux::Result<Option<String>> {
+            Ok(Some(format!("server-{}", self.server.get())))
+        }
+
+        fn ensure_window(&self, _name: &str, _command: &str) -> synto_mux::Result<PaneRef> {
+            unimplemented!("not used by ops")
+        }
+
+        fn panes(&self) -> synto_mux::Result<Vec<PaneInfo>> {
+            Ok(self.panes.borrow().clone())
+        }
+
+        fn capture(&self, pane: &str, _lines: usize) -> synto_mux::Result<String> {
+            Ok(format!("screen of {pane}"))
+        }
+
+        fn send_text(&self, pane: &PaneRef, text: &str) -> synto_mux::Result<()> {
+            self.sent
+                .borrow_mut()
+                .push((pane.pane.clone(), text.to_owned()));
+            Ok(())
+        }
+
+        fn kill(&self, pane: &PaneRef) -> synto_mux::Result<()> {
+            self.panes.borrow_mut().retain(|p| p.window != pane.window);
+            Ok(())
+        }
+
+        fn select(&self, _pane: &PaneRef) -> synto_mux::Result<()> {
+            Ok(())
+        }
+
+        fn switch_to(&self, _pane: &PaneRef) -> synto_mux::Result<bool> {
+            Ok(true)
+        }
+
+        fn attach_command(&self) -> Command {
+            Command::new("true")
+        }
+    }
+
+    struct Fixture {
+        _home: tempfile::TempDir,
+        synto: Synto<FakeMux>,
+    }
+
+    fn fixture_with(mux: FakeMux, extra_config: &str) -> Fixture {
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = Home::at(home_dir.path());
+        let config = Config::parse(&format!("{DEFAULT_CONFIG}\n{extra_config}")).unwrap();
+        let synto = Synto::with_parts(
+            home,
+            config,
+            Store::open_in_memory().unwrap(),
+            mux,
+            PathBuf::from("/opt/synto"),
+        );
+        Fixture {
+            _home: home_dir,
+            synto,
+        }
+    }
+
+    fn fixture() -> Fixture {
+        fixture_with(FakeMux::default(), "")
+    }
+
+    /// A request with an explicit handle, so tests can refer to it.
+    fn req(handle: &str, agent: &str) -> NewTaskRequest {
+        NewTaskRequest {
+            handle: Some(handle.to_owned()),
+            agent: Some(agent.to_owned()),
+            prompt: Some("do the thing".to_owned()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn new_claude_task_in_scratch_dir() {
+        let f = fixture();
+        let task = f.synto.new_task(req("research/a", "claude")).unwrap();
+        assert_eq!(task.status, Status::Starting);
+        assert_eq!(task.tmux_pane.as_deref(), Some("%0"));
+        assert!(task.session_id.is_some());
+        assert!(task.dir.ends_with("tasks/research-a/work"));
+
+        let task_dir = Path::new(&task.task_dir);
+        assert!(task_dir.join("outputs").is_dir());
+        assert_eq!(
+            std::fs::read_to_string(task_dir.join(PROMPT_FILE)).unwrap(),
+            "do the thing"
+        );
+        let settings = std::fs::read_to_string(task_dir.join(CLAUDE_SETTINGS_FILE)).unwrap();
+        assert!(settings.contains("/opt/synto hook stop"));
+
+        let spawned = f.synto.mux.spawned.borrow();
+        let (name, dir, command, env) = &spawned[0];
+        assert_eq!(name, "research/a");
+        assert_eq!(dir, Path::new(&task.dir));
+        assert!(command.starts_with("claude --settings "), "{command}");
+        assert!(command.contains("--session-id"));
+        assert!(env.contains(&(TASK_ENV.to_owned(), task.id.to_string())));
+    }
+
+    #[test]
+    fn handle_and_title_come_from_the_prompt() {
+        let f = fixture();
+        let task = f
+            .synto
+            .new_task(NewTaskRequest {
+                prompt: Some("\n  Survey HNSW-on-LSM designs for RDB\nmore detail".to_owned()),
+                agent: Some("shell".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(task.handle, "survey-hnsw-on-lsm-1");
+        assert_eq!(task.name(), "Survey HNSW-on-LSM designs for RDB");
+        assert!(task.dir.ends_with("tasks/survey-hnsw-on-lsm-1/work"));
+
+        let bare = f
+            .synto
+            .new_task(NewTaskRequest {
+                agent: Some("shell".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            (bare.handle.as_str(), bare.title.as_deref()),
+            ("task-2", None)
+        );
+
+        // Lookup by id or handle; rename changes only the title.
+        assert_eq!(f.synto.task("2").unwrap().id, bare.id);
+        let renamed = f.synto.rename("task-2", Some("  Index research ")).unwrap();
+        assert_eq!(
+            (renamed.name(), renamed.handle.as_str()),
+            ("Index research", "task-2")
+        );
+        assert_eq!(f.synto.rename("2", Some("")).unwrap().name(), "task-2");
+    }
+
+    #[test]
+    fn slugs_and_titles() {
+        assert_eq!(slugify("Survey HNSW-on-LSM designs"), "survey-hnsw-on-lsm");
+        assert_eq!(slugify("  ¿Qué? fix  bug!! "), "qu-fix-bug");
+        assert_eq!(slugify("!!!"), "task");
+        assert_eq!(slugify(""), "task");
+        let long = slugify("supercalifragilisticexpialidocious-and-more words");
+        assert!(long.len() <= SLUG_LEN, "{long}");
+        assert_eq!(
+            default_title("\n\n  first line \nsecond").as_deref(),
+            Some("first line")
+        );
+        assert_eq!(default_title("   \n"), None);
+        let title = default_title(&"x".repeat(200)).unwrap();
+        assert_eq!(title.chars().count(), TITLE_LEN);
+    }
+
+    #[test]
+    fn generic_agents_start_running() {
+        let f = fixture();
+        let task = f.synto.new_task(req("s", "shell")).unwrap();
+        assert_eq!(task.status, Status::Running);
+        assert!(
+            !Path::new(&task.task_dir)
+                .join(CLAUDE_SETTINGS_FILE)
+                .exists()
+        );
+    }
+
+    #[test]
+    fn rejects_bad_ids_duplicates_and_unknown_agents() {
+        let f = fixture();
+        for handle in ["", "/a", "a/", "a b", "a/../b", "-a", "123"] {
+            assert!(
+                f.synto.new_task(req(handle, "shell")).is_err(),
+                "{handle:?}"
+            );
+        }
+        f.synto.new_task(req("a", "shell")).unwrap();
+        assert!(f.synto.new_task(req("a", "shell")).is_err());
+        assert!(f.synto.new_task(req("b", "nope")).is_err());
+    }
+
+    #[test]
+    fn failed_spawn_rolls_back() {
+        let f = fixture_with(
+            FakeMux {
+                fail_spawn: true,
+                ..Default::default()
+            },
+            "",
+        );
+        assert!(f.synto.new_task(req("a", "claude")).is_err());
+        assert!(f.synto.store.get_by_handle("a").unwrap().is_none());
+        assert!(!f.synto.home.task_dir("a").exists());
+    }
+
+    #[test]
+    fn limits_depth_children_and_running() {
+        let f = fixture();
+        f.synto.new_task(req("root", "shell")).unwrap();
+        let child = |id: &str, parent: &str| NewTaskRequest {
+            parent: Some(parent.to_owned()),
+            ..req(id, "shell")
+        };
+        f.synto.new_task(child("c1", "root")).unwrap();
+        f.synto.new_task(child("g1", "c1")).unwrap();
+        let err = f.synto.new_task(child("gg1", "g1")).unwrap_err();
+        assert!(err.to_string().contains("max_depth"), "{err}");
+
+        let f = fixture();
+        f.synto.new_task(req("p", "shell")).unwrap();
+        for i in 0..8 {
+            f.synto.new_task(child(&format!("k{i}"), "p")).unwrap();
+        }
+        let err = f.synto.new_task(child("k8", "p")).unwrap_err();
+        assert!(err.to_string().contains("max_children"), "{err}");
+    }
+
+    #[test]
+    fn max_running_counts_live_tasks() {
+        let f = fixture();
+        let mut synto = f.synto;
+        synto.config.limits.max_running = 1;
+        synto.new_task(req("a", "shell")).unwrap();
+        assert!(synto.new_task(req("b", "shell")).is_err());
+        synto.stop("a").unwrap();
+        synto.new_task(req("b", "shell")).unwrap();
+    }
+
+    #[test]
+    fn reconcile_marks_missing_and_dead_panes() {
+        let f = fixture();
+        f.synto.new_task(req("gone", "shell")).unwrap();
+        f.synto.new_task(req("dead", "shell")).unwrap();
+        f.synto.new_task(req("ok", "shell")).unwrap();
+        {
+            let mut panes = f.synto.mux.panes.borrow_mut();
+            panes.retain(|p| p.pane != "%0");
+            panes.iter_mut().find(|p| p.pane == "%1").unwrap().dead = true;
+        }
+        let statuses: Vec<_> = f
+            .synto
+            .tasks()
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.handle, t.status))
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                ("gone".to_owned(), Status::Killed),
+                ("dead".to_owned(), Status::Exited),
+                ("ok".to_owned(), Status::Running),
+            ]
+        );
+    }
+
+    #[test]
+    fn stop_resume_send() {
+        let f = fixture();
+        let task = f.synto.new_task(req("a", "claude")).unwrap();
+        f.synto.send("a", "hello").unwrap();
+        assert_eq!(
+            f.synto.mux.sent.borrow()[0],
+            ("%0".to_owned(), "hello".to_owned())
+        );
+
+        // Resuming a live task is a no-op.
+        assert_eq!(
+            f.synto.resume("a").unwrap().tmux_pane.as_deref(),
+            Some("%0")
+        );
+
+        f.synto.stop("a").unwrap();
+        assert_eq!(f.synto.task("a").unwrap().status, Status::Killed);
+        assert!(f.synto.send("a", "hello").is_err());
+
+        let resumed = f.synto.resume("a").unwrap();
+        assert_eq!(resumed.status, Status::Starting);
+        assert_eq!(resumed.tmux_pane.as_deref(), Some("%1"));
+        let spawned = f.synto.mux.spawned.borrow();
+        let command = &spawned[1].2;
+        let resume_flag = format!("--resume {}", task.session_id.unwrap());
+        assert!(command.contains(&resume_flag), "{command}");
+    }
+
+    #[test]
+    fn remove_requires_force_while_running() {
+        let f = fixture();
+        let task = f.synto.new_task(req("a", "shell")).unwrap();
+        assert!(f.synto.remove("a", RemoveOptions::default()).is_err());
+        f.synto
+            .remove(
+                "a",
+                RemoveOptions {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(f.synto.store.get_by_handle("a").unwrap().is_none());
+        assert!(!Path::new(&task.task_dir).exists());
+        assert!(f.synto.mux.panes.borrow().is_empty());
+    }
+
+    #[test]
+    fn worktree_task_lifecycle() {
+        let repo = temp_repo();
+        let f = fixture();
+        let task = f
+            .synto
+            .new_task(NewTaskRequest {
+                repo: Some(repo.path().to_path_buf()),
+                ..req("feat/x", "shell")
+            })
+            .unwrap();
+        assert_eq!(task.branch.as_deref(), Some("synto/feat/x"));
+        let repo_name = repo.path().file_name().unwrap().to_string_lossy();
+        assert_eq!(task.project.as_deref(), Some(repo_name.as_ref()));
+        let dir = Path::new(&task.dir);
+        assert!(dir.join("a.txt").exists());
+
+        std::fs::write(dir.join("a.txt"), "changed\n").unwrap();
+        assert!(f.synto.diff("feat/x").unwrap().contains("+changed"));
+
+        f.synto.stop("feat/x").unwrap();
+        assert!(
+            f.synto.remove("feat/x", RemoveOptions::default()).is_err(),
+            "dirty worktree"
+        );
+        f.synto
+            .remove(
+                "feat/x",
+                RemoveOptions {
+                    force: true,
+                    delete_branch: true,
+                },
+            )
+            .unwrap();
+        assert!(!dir.exists());
+        assert!(worktree::resolve(repo.path(), "synto/feat/x").is_err());
+    }
+
+    #[test]
+    fn claude_worktree_gets_local_hooks_outside_git() {
+        let repo = temp_repo();
+        let f = fixture();
+        let task = f
+            .synto
+            .new_task(NewTaskRequest {
+                repo: Some(repo.path().to_path_buf()),
+                ..req("c", "claude")
+            })
+            .unwrap();
+        let dir = Path::new(&task.dir);
+        let local = std::fs::read_to_string(dir.join(CLAUDE_LOCAL_SETTINGS_FILE)).unwrap();
+        assert!(local.contains(&format!("/opt/synto hook stop --task {}", task.id)));
+        assert!(claude::is_synto_settings(&local));
+        // Excluded, so the worktree stays clean and removes without --force.
+        let diff = worktree::diff(dir, task.base_ref.as_deref().unwrap()).unwrap();
+        assert!(diff.starts_with("No changes"), "{diff}");
+
+        // Resume rewrites it, and does not list the exclude pattern twice.
+        f.synto.stop("c").unwrap();
+        f.synto.resume("c").unwrap();
+        let exclude = std::fs::read_to_string(repo.path().join(".git/info/exclude")).unwrap();
+        assert_eq!(exclude.matches(CLAUDE_LOCAL_SETTINGS_FILE).count(), 1);
+
+        f.synto.stop("c").unwrap();
+        f.synto.remove("c", RemoveOptions::default()).unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn keeps_a_local_settings_file_it_did_not_write() {
+        let repo = temp_repo();
+        let theirs = r#"{"permissions": {"allow": ["Bash"]}}"#;
+        std::fs::create_dir(repo.path().join(".claude")).unwrap();
+        std::fs::write(repo.path().join(CLAUDE_LOCAL_SETTINGS_FILE), theirs).unwrap();
+        for args in [&["add", "-f", "."][..], &["commit", "-q", "-m", "settings"]] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(repo.path())
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let f = fixture();
+        let task = f
+            .synto
+            .new_task(NewTaskRequest {
+                repo: Some(repo.path().to_path_buf()),
+                ..req("c", "claude")
+            })
+            .unwrap();
+        let local = Path::new(&task.dir).join(CLAUDE_LOCAL_SETTINGS_FILE);
+        assert_eq!(std::fs::read_to_string(local).unwrap(), theirs);
+        assert!(
+            Path::new(&task.task_dir)
+                .join(CLAUDE_SETTINGS_FILE)
+                .exists()
+        );
+    }
+
+    #[test]
+    fn terminal_editor_opens_in_a_window() {
+        let mut f = fixture();
+        f.synto.config.editor = EditorConfig {
+            command: Some("nvim -O".to_owned()),
+            terminal: Some(true),
+        };
+        let task = f.synto.new_task(req("e", "shell")).unwrap();
+        let opened = f.synto.open_editor(&task, Path::new("/repo dir")).unwrap();
+        assert!(matches!(opened, Opened::Window(_)));
+        let spawned = f.synto.mux.spawned.borrow();
+        let (name, dir, command, _) = spawned.last().unwrap();
+        assert_eq!(name, "edit/e");
+        assert_eq!(dir, Path::new("/repo dir"));
+        assert_eq!(command, "nvim -O '/repo dir'");
+        // Not a task: the editor's window never changes task state.
+        drop(spawned);
+        assert_eq!(f.synto.task("e").unwrap().tmux_pane, task.tmux_pane);
+    }
+
+    #[test]
+    fn gui_editor_runs_in_the_background() {
+        let mut f = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("opened");
+        f.synto.config.editor = EditorConfig {
+            command: Some(format!("sh -c 'pwd > {}' --", marker.display())),
+            terminal: Some(false),
+        };
+        let task = f.synto.new_task(req("g", "shell")).unwrap();
+        let spawned_before = f.synto.mux.spawned.borrow().len();
+        assert_eq!(
+            f.synto.open_editor(&task, dir.path()).unwrap(),
+            Opened::Background
+        );
+        assert_eq!(f.synto.mux.spawned.borrow().len(), spawned_before);
+        for _ in 0..50 {
+            if marker.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(marker.exists());
+    }
+
+    #[test]
+    fn transcript_drives_status_when_hooks_are_silent() {
+        let mut f = fixture();
+        let claude_dir = tempfile::tempdir().unwrap();
+        f.synto.claude_dir = Some(claude_dir.path().to_path_buf());
+        let task = f.synto.new_task(req("t", "claude")).unwrap();
+        assert_eq!(task.status, Status::Starting);
+        let project = claude_dir.path().join("projects/-some-dir");
+        std::fs::create_dir_all(&project).unwrap();
+        let transcript = project.join(format!("{}.jsonl", task.session_id.unwrap()));
+        let write = |stop_reason: &str| {
+            let line = serde_json::json!({
+                "type": "assistant",
+                "message": {"stop_reason": stop_reason},
+            });
+            std::fs::write(&transcript, format!("{line}\n")).unwrap();
+        };
+        let status = || f.synto.task("t").unwrap().status;
+
+        // No transcript yet: unchanged.
+        f.synto.reconcile().unwrap();
+        assert_eq!(status(), Status::Starting);
+        write("tool_use");
+        f.synto.reconcile().unwrap();
+        assert_eq!(status(), Status::Running);
+        write("end_turn");
+        f.synto.reconcile().unwrap();
+        assert_eq!(status(), Status::Idle);
+
+        // Once a hook reports the transcript, hooks own the status.
+        let id = f.synto.task("t").unwrap().id;
+        f.synto
+            .store
+            .set_session(id, None, Some(&transcript.to_string_lossy()))
+            .unwrap();
+        f.synto.store.set_status(id, Status::Waiting, None).unwrap();
+        f.synto.reconcile().unwrap();
+        assert_eq!(status(), Status::Waiting);
+    }
+
+    #[test]
+    fn restarted_server_loses_panes_and_resume_lost_restores_them() {
+        let f = fixture();
+        let old = f.synto.new_task(req("old", "shell")).unwrap();
+        let stopped = f.synto.new_task(req("stopped", "shell")).unwrap();
+        f.synto.stop("stopped").unwrap();
+        assert_eq!(old.tmux_server.as_deref(), Some("server-0"));
+
+        // Reboot: a new server whose first pane reuses the old task's id.
+        f.synto.mux.server.set(1);
+        {
+            let mut panes = f.synto.mux.panes.borrow_mut();
+            panes.clear();
+            panes.push(PaneInfo {
+                window: "@0".to_owned(),
+                pane: old.tmux_pane.clone().unwrap(),
+                dead: false,
+                current_command: "synto".to_owned(),
+            });
+        }
+        f.synto.reconcile().unwrap();
+        assert_eq!(f.synto.task("old").unwrap().status, Status::Killed);
+        assert!(
+            f.synto
+                .pane(&f.synto.task("old").unwrap())
+                .unwrap()
+                .is_none()
+        );
+
+        let resumed = f.synto.resume_lost().unwrap();
+        let handles: Vec<_> = resumed.iter().map(|(handle, _)| handle.as_str()).collect();
+        assert_eq!(handles, ["old"], "a task stopped by the user stays stopped");
+        let task = resumed[0].1.as_ref().unwrap();
+        assert_eq!(task.status, Status::Running);
+        assert_eq!(task.tmux_server.as_deref(), Some("server-1"));
+        assert_eq!(f.synto.task("stopped").unwrap().status, Status::Killed);
+        assert!(f.synto.resume_lost().unwrap().is_empty());
+        assert_eq!(stopped.handle, "stopped");
+    }
+
+    #[test]
+    fn tasks_without_a_recorded_server_adopt_the_current_one() {
+        let f = fixture();
+        let task = f.synto.new_task(req("legacy", "shell")).unwrap();
+        let (window, pane) = (task.tmux_window.unwrap(), task.tmux_pane.unwrap());
+        f.synto
+            .store
+            .set_tmux(task.id, &window, &pane, None)
+            .unwrap();
+        f.synto.reconcile().unwrap();
+        let task = f.synto.task("legacy").unwrap();
+        assert_eq!(task.tmux_server.as_deref(), Some("server-0"));
+        assert_eq!(task.status, Status::Running);
+    }
+
+    #[test]
+    fn prs_are_recorded_per_task() {
+        let f = fixture();
+        let task = f.synto.new_task(req("p", "shell")).unwrap();
+        let (_, pr) = f
+            .synto
+            .add_pr("p", "https://github.example.com/o/r/pull/5/files")
+            .unwrap();
+        assert_eq!(pr.url, "https://github.example.com/o/r/pull/5");
+        assert!(
+            !f.synto.record_prs(task.id, &[pr]).unwrap(),
+            "already known"
+        );
+        assert_eq!(f.synto.store.prs(task.id).unwrap().len(), 1);
+        assert!(
+            f.synto
+                .add_pr("p", "https://github.example.com/o/r/issues/5")
+                .is_err()
+        );
+    }
+}

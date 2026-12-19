@@ -1,0 +1,9 @@
+{
+  "markdown": {},
+  "toml": {},
+  "excludes": ["**/target"],
+  "plugins": [
+    "https://artifactory.rbx.com/artifactory/generic-github-com-remote/dprint/dprint-plugin-markdown/releases/download/0.17.8/plugin.wasm@3c810df549d80bc7682697734bb33a4041d0350b63ed6c17020bdec0fb138eab",
+    "https://artifactory.rbx.com/artifactory/generic-github-com-remote/dprint/dprint-plugin-toml/releases/download/0.6.3/plugin.wasm@6837e8fec29f39e369c9f77fe0dd4b80bd5b39b4d39ef898ac0f13eccff528db"
+  ]
+}

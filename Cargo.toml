@@ -1,0 +1,52 @@
+# Cargo.toml – workspace root
+
+[workspace]
+members = ["crates/*"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.lints.rust]
+# Treat all compiler warnings (unused code, dead_code, unused_mut, etc.) as
+# errors so builds fail loudly instead of silently emitting warnings.
+warnings = "deny"
+
+[workspace.lints.clippy]
+# https://rust-lang.github.io/rust-clippy/stable/index.html#str_to_string
+str_to_string = "warn"
+
+[workspace.lints.rustdoc]
+# Make doc formatting warnings into errors
+bare_urls = "deny"
+broken_intra_doc_links = "deny"
+invalid_codeblock_attributes = "deny"
+invalid_html_tags = "deny"
+invalid_rust_codeblocks = "deny"
+missing_crate_level_docs = "deny"
+private_doc_tests = "deny"
+private_intra_doc_links = "deny"
+redundant_explicit_links = "deny"
+unescaped_backticks = "deny"
+
+# workspace packages
+[workspace.dependencies]
+# internal
+synto-core = { path = "crates/synto-core" }
+synto-mux = { path = "crates/synto-mux" }
+synto-store = { path = "crates/synto-store" }
+
+# external
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+dirs = "7.0.0"
+ratatui = "0.30.2"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+toml = "1.2.3"
+uuid = { version = "1.29.3", features = ["v4"] }

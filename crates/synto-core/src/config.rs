@@ -1,0 +1,305 @@
+//! `config.toml`: agent definitions, tmux settings and spawn limits.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde::Deserialize;
+
+use crate::error::IoContext;
+use crate::{Error, Result};
+
+/// Written to `config.toml` the first time synto runs.
+pub const DEFAULT_CONFIG: &str = r#"# synto configuration. Edit freely; synto re-reads it on every command.
+
+# Agent used when `synto new` is given no `--agent`.
+default_agent = "claude"
+
+[tmux]
+# Every task is a window in this tmux session.
+session = "synto"
+# `tmux -L <socket>`; leave unset to use your normal tmux server.
+# socket = "synto"
+
+[editor]
+# What `o` in the dashboard opens a task's repo with; the directory is appended.
+# Default: $VISUAL, then $EDITOR, then `code`.
+# command = "nvim"
+# true: a terminal editor, opened in a tmux window next to the agent.
+# false: a GUI editor, launched in the background. Default: guessed from command.
+# terminal = true
+
+[limits]
+# Refuse `synto new` beyond these, so an orchestrating agent can't run away.
+max_running = 16
+max_depth = 2
+max_children = 8
+
+# kind = "claude": full integration (hooks for status, exact resume, sub-agents).
+[agents.claude]
+kind = "claude"
+command = "claude"
+# Extra arguments added to every launch, e.g. ["--model", "opus"].
+args = []
+# Pass `--session-id` so `synto resume` reopens exactly this conversation.
+session_id = true
+# Tell the agent about synto (outputs dir, `synto new` for delegation).
+system_prompt = true
+
+# kind = "generic": any terminal program. `{prompt}` expands to the prompt,
+# `{id}`, `{task_dir}` and `{outputs}` to the task's values. Status comes from
+# the process exiting; resume runs `resume` in the task's directory.
+# These flags are unverified -- check each agent's `--help`.
+[agents.codex]
+kind = "generic"
+start = "codex {prompt}"
+resume = "codex resume --last"
+
+[agents.opencode]
+kind = "generic"
+start = "opencode --prompt {prompt}"
+resume = "opencode --continue"
+
+# A plain shell, handy for trying synto out.
+[agents.shell]
+kind = "generic"
+start = "${SHELL:-/bin/sh}"
+"#;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    #[serde(default = "default_agent")]
+    pub default_agent: String,
+    #[serde(default)]
+    pub tmux: TmuxConfig,
+    #[serde(default)]
+    pub editor: EditorConfig,
+    #[serde(default)]
+    pub limits: Limits,
+    #[serde(default)]
+    pub agents: BTreeMap<String, AgentConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TmuxConfig {
+    #[serde(default = "default_session")]
+    pub session: String,
+    pub socket: Option<String>,
+}
+
+impl Default for TmuxConfig {
+    fn default() -> Self {
+        TmuxConfig {
+            session: default_session(),
+            socket: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditorConfig {
+    /// Shell command the directory is appended to.
+    pub command: Option<String>,
+    /// Whether it runs in a terminal (tmux window) rather than as a GUI app.
+    pub terminal: Option<bool>,
+}
+
+/// GUI editors' command names, for guessing `editor.terminal`.
+const GUI_EDITORS: &[&str] = &[
+    "code",
+    "code-insiders",
+    "codium",
+    "cursor",
+    "windsurf",
+    "zed",
+    "subl",
+    "mate",
+    "idea",
+    "fleet",
+    "rustrover",
+    "goland",
+    "clion",
+    "pycharm",
+    "webstorm",
+    "open",
+];
+
+impl EditorConfig {
+    /// The editor command and whether it is a terminal editor, from the
+    /// config, then `$VISUAL` / `$EDITOR`, then `code`.
+    pub fn resolve(&self) -> (String, bool) {
+        let command = self
+            .command
+            .clone()
+            .or_else(|| std::env::var("VISUAL").ok())
+            .or_else(|| std::env::var("EDITOR").ok())
+            .filter(|command| !command.trim().is_empty())
+            .unwrap_or_else(|| "code".to_owned());
+        let terminal = self.terminal.unwrap_or_else(|| {
+            let program = command.split_whitespace().next().unwrap_or_default();
+            let name = program.rsplit('/').next().unwrap_or(program);
+            !GUI_EDITORS.contains(&name)
+        });
+        (command, terminal)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    #[serde(default = "default_max_running")]
+    pub max_running: usize,
+    #[serde(default = "default_max_depth")]
+    pub max_depth: usize,
+    #[serde(default = "default_max_children")]
+    pub max_children: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            max_running: default_max_running(),
+            max_depth: default_max_depth(),
+            max_children: default_max_children(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentKind {
+    Claude,
+    Generic,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentConfig {
+    pub kind: AgentKind,
+    /// Executable for `kind = "claude"`.
+    #[serde(default = "default_claude_command")]
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default = "yes")]
+    pub session_id: bool,
+    #[serde(default = "yes")]
+    pub system_prompt: bool,
+    /// Command template for `kind = "generic"`.
+    pub start: Option<String>,
+    pub resume: Option<String>,
+}
+
+impl Config {
+    /// Loads `path`, writing [`DEFAULT_CONFIG`] there first if it is missing.
+    pub fn load_or_init(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .context(|| format!("create {}", parent.display()))?;
+            }
+            std::fs::write(path, DEFAULT_CONFIG).context(|| format!("write {}", path.display()))?;
+        }
+        let text = std::fs::read_to_string(path).context(|| format!("read {}", path.display()))?;
+        Self::parse(&text).map_err(|message| Error::Config {
+            path: path.display().to_string(),
+            message,
+        })
+    }
+
+    pub fn parse(text: &str) -> std::result::Result<Self, String> {
+        let config: Config = toml::from_str(text).map_err(|err| err.to_string())?;
+        for (name, agent) in &config.agents {
+            if agent.kind == AgentKind::Generic && agent.start.is_none() {
+                return Err(format!("agents.{name}: generic agents need `start`"));
+            }
+        }
+        Ok(config)
+    }
+
+    pub fn agent(&self, name: &str) -> Result<&AgentConfig> {
+        self.agents.get(name).ok_or_else(|| {
+            let known: Vec<_> = self.agents.keys().map(String::as_str).collect();
+            Error::Invalid(format!(
+                "unknown agent `{name}` (configured: {})",
+                known.join(", ")
+            ))
+        })
+    }
+}
+
+fn default_agent() -> String {
+    "claude".to_owned()
+}
+
+fn default_session() -> String {
+    "synto".to_owned()
+}
+
+fn default_claude_command() -> String {
+    "claude".to_owned()
+}
+
+fn default_max_running() -> usize {
+    16
+}
+
+fn default_max_depth() -> usize {
+    2
+}
+
+fn default_max_children() -> usize {
+    8
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_parses() {
+        let config = Config::parse(DEFAULT_CONFIG).unwrap();
+        assert_eq!(config.default_agent, "claude");
+        assert_eq!(config.tmux.session, "synto");
+        assert_eq!(config.agent("claude").unwrap().kind, AgentKind::Claude);
+        assert_eq!(config.agent("codex").unwrap().kind, AgentKind::Generic);
+        assert!(config.agent("nope").is_err());
+    }
+
+    #[test]
+    fn editor_kind_is_guessed_from_the_command() {
+        let editor = |command: &str, terminal: Option<bool>| {
+            EditorConfig {
+                command: Some(command.to_owned()),
+                terminal,
+            }
+            .resolve()
+        };
+        assert_eq!(editor("nvim", None), ("nvim".to_owned(), true));
+        assert!(!editor("code --new-window", None).1);
+        assert!(!editor("/usr/local/bin/cursor", None).1);
+        assert!(editor("code", Some(true)).1);
+        let config = Config::parse("[editor]\ncommand = \"zed\"\n").unwrap();
+        assert_eq!(config.editor.resolve(), ("zed".to_owned(), false));
+    }
+
+    #[test]
+    fn generic_agent_requires_start() {
+        let err = Config::parse("[agents.x]\nkind = \"generic\"\n").unwrap_err();
+        assert!(err.contains("need `start`"), "{err}");
+    }
+
+    #[test]
+    fn load_or_init_writes_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub/config.toml");
+        Config::load_or_init(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), DEFAULT_CONFIG);
+    }
+}

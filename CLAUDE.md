@@ -1,0 +1,48 @@
+# CLAUDE.md - synto
+
+synto runs many coding agents in tmux and supervises them from a TUI. See `README.md` for
+user-facing behavior.
+
+## Commands
+
+```bash
+make build              # cargo build --workspace --all-targets
+make test               # cargo test --workspace (tmux tests use a private -L socket)
+make lint               # clippy -D warnings, cargo machete, rustdoc -D warnings
+make fmt                # cargo +nightly fmt --all + dprint fmt
+./scripts/smoke.sh      # end-to-end: real tmux server, throwaway SYNTO_HOME, fake claude
+```
+
+## Crates
+
+| crate         | role                                                                      |
+| ------------- | ------------------------------------------------------------------------- |
+| `synto-store` | SQLite state (`tasks`, `events`), migrations via `PRAGMA user_version`    |
+| `synto-mux`   | `Mux` trait + `Tmux` backend (runs the `tmux` command)                    |
+| `synto-core`  | config, agent command building, Claude hooks/transcripts, worktrees, ops  |
+| `synto`       | binary: clap CLI (`cli.rs`), hook entry (`hook.rs`), ratatui TUI (`tui/`) |
+
+## Invariants
+
+- The core is agent-agnostic. Agent-specific behavior lives behind `AgentKind` in
+  `synto-core/src/agent.rs` (command lines) and `claude.rs` (hooks, transcripts). Generic agents
+  must keep working with no hooks at all.
+- `synto hook` must never print or fail visibly: Claude may treat hook stdout as context. Errors
+  go to `$SYNTO_HOME/hook.log`.
+- Never touch the user's global agent config. Claude hooks are installed per launch via
+  `--settings`.
+- Tasks have three identities: `id` (SQLite integer, AUTOINCREMENT, carried in `SYNTO_TASK`),
+  `handle` (generated from the prompt, never changes; names directories, branches and tmux
+  windows) and `title` (editable display name). Never key anything outside SQLite on the title.
+- tmux session targets are always `=<session>:`; without the colon tmux can resolve the name to a
+  window in the caller's session.
+- Tests that need tmux use a private `-L` socket and kill their server on drop. Never create
+  sessions on the user's default server from tests.
+- Tests use `FakeMux` (in `ops.rs`) for operation logic; only `synto-mux` and `smoke.sh` talk to a
+  real tmux.
+
+## Style
+
+Follows rdb-kv conventions: workspace lints (`warnings = "deny"`, clippy `str_to_string`, strict
+rustdoc), `rustfmt.toml` import grouping, `thiserror` in library crates, `anyhow` in the binary,
+`let ... else` for short failure paths.
