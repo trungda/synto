@@ -2,4 +2,4 @@
 
 [toolchain]
 channel = "1.100.1"
-components = ["cargo", "clippy", "rust-analyzer", "rust-std", "rustc", "rustfmt"]
+components = ["cargo", "clippy", "rust-std", "rustc", "rustfmt"]
