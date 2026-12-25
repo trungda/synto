@@ -1,4 +1,5 @@
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -11,8 +12,19 @@ pub const MIN_TMUX_VERSION: (u32, u32) = (3, 2);
 /// How long [`Mux::kill`] waits after `SIGTERM` before `SIGKILL`.
 const KILL_GRACE: Duration = Duration::from_secs(2);
 
-/// Paste buffer synto uses for [`Mux::send_text`].
-const BUFFER: &str = "synto-send";
+/// Prefix of the paste buffers [`Mux::send_text`] uses. tmux buffers are
+/// shared by the whole server, so each call gets its own buffer: with a fixed
+/// name, two concurrent sends could paste each other's text.
+const BUFFER_PREFIX: &str = "synto-send";
+
+/// Distinguishes sends from different threads of one process.
+static NEXT_BUFFER: AtomicU64 = AtomicU64::new(0);
+
+/// A paste buffer name no other send, in this or another process, is using.
+fn buffer_name() -> String {
+    let n = NEXT_BUFFER.fetch_add(1, Ordering::Relaxed);
+    format!("{BUFFER_PREFIX}-{}-{n}", std::process::id())
+}
 
 /// tmux backend: every task is a window in one tmux session.
 #[derive(Debug, Clone)]
@@ -268,10 +280,15 @@ impl Mux for Tmux {
     }
 
     fn send_text(&self, pane: &PaneRef, text: &str) -> Result<()> {
-        self.run(&["set-buffer", "-b", BUFFER, "--", text])?;
+        let buffer = buffer_name();
+        self.run(&["set-buffer", "-b", &buffer, "--", text])?;
         // `-p` uses bracketed paste when the app asked for it, so multi-line
-        // messages arrive as one input instead of one submit per line.
-        self.run(&["paste-buffer", "-p", "-d", "-b", BUFFER, "-t", &pane.pane])?;
+        // messages arrive as one input instead of one submit per line. `-d`
+        // deletes the buffer once pasted.
+        if let Err(err) = self.run(&["paste-buffer", "-p", "-d", "-b", &buffer, "-t", &pane.pane]) {
+            let _ = self.run(&["delete-buffer", "-b", &buffer]);
+            return Err(err);
+        }
         // Give the agent's TUI a moment to absorb the paste before submitting.
         thread::sleep(Duration::from_millis(150));
         self.run(&["send-keys", "-t", &pane.pane, "Enter"])?;
@@ -511,6 +528,58 @@ mod tests {
 
         tmux.kill(&pane).unwrap();
         assert!(!tmux.panes().unwrap().iter().any(|p| p.pane == pane.pane));
+    }
+
+    #[test]
+    fn concurrent_sends_reach_their_own_panes() {
+        let Some(server) = server("concurrent-send") else {
+            return;
+        };
+        let tmux = &server.0;
+        let dir = tempfile::tempdir().unwrap();
+        let panes: Vec<PaneRef> = ["a", "b", "c"]
+            .iter()
+            .map(|name| {
+                tmux.spawn(&SpawnSpec {
+                    name,
+                    dir: dir.path(),
+                    command: "cat",
+                    env: &[],
+                })
+                .unwrap()
+            })
+            .collect();
+
+        const SENDS: usize = 5;
+        thread::scope(|scope| {
+            for (i, pane) in panes.iter().enumerate() {
+                scope.spawn(move || {
+                    for n in 0..SENDS {
+                        tmux.send_text(pane, &format!("msg-for-{i}-{n}")).unwrap();
+                    }
+                });
+            }
+        });
+
+        for (i, pane) in panes.iter().enumerate() {
+            let own = format!("msg-for-{i}-{}", SENDS - 1);
+            assert!(
+                wait_for(|| tmux.capture(&pane.pane, 100).unwrap().contains(&own)),
+                "pane {i} never got its last message"
+            );
+            let screen = tmux.capture(&pane.pane, 100).unwrap();
+            for other in (0..panes.len()).filter(|&j| j != i) {
+                assert!(
+                    !screen.contains(&format!("msg-for-{other}-")),
+                    "pane {i} got pane {other}'s message:\n{screen}"
+                );
+            }
+        }
+        let buffers = tmux.run(&["list-buffers", "-F", "#{buffer_name}"]).unwrap();
+        assert!(
+            !buffers.contains(BUFFER_PREFIX),
+            "leaked buffers: {buffers}"
+        );
     }
 
     #[test]

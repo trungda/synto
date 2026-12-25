@@ -9,5 +9,5 @@ mod model;
 mod schema;
 mod store;
 
-pub use model::{Event, HandleSpec, Location, NewTask, Pr, Status, Task};
+pub use model::{Caps, Event, HandleSpec, Location, NewTask, Pr, Status, Task};
 pub use store::{Store, StoreError, now_millis};

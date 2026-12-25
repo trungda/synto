@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
 
-use crate::model::{Event, HandleSpec, Location, NewTask, Pr, Status, Task};
+use crate::model::{Caps, Event, HandleSpec, Location, NewTask, Pr, Status, Task};
 use crate::schema::MIGRATIONS;
 
 #[derive(Debug, thiserror::Error)]
@@ -14,6 +14,14 @@ pub enum StoreError {
     TaskExists(String),
     #[error("task `{0}` not found")]
     TaskNotFound(String),
+    #[error("{running} tasks are running (limits.max_running = {max})")]
+    TooManyRunning { running: usize, max: usize },
+    #[error("`{parent}` already has {children} running children (limits.max_children = {max})")]
+    TooManyChildren {
+        parent: String,
+        children: usize,
+        max: usize,
+    },
     #[error("corrupt row: {0}")]
     Corrupt(String),
 }
@@ -84,6 +92,9 @@ impl Store {
     }
 
     fn insert_locked(&self, task: &NewTask) -> Result<i64> {
+        if let Some(caps) = task.caps {
+            self.check_caps(caps, task.parent_id)?;
+        }
         let last: i64 = self
             .conn
             .query_row(
@@ -124,6 +135,44 @@ impl Store {
             }
             Err(err) => Err(err.into()),
         }
+    }
+
+    /// Fails if inserting one more live task would exceed `caps`. Runs under
+    /// the insert's write lock, so the counts include every committed insert.
+    fn check_caps(&self, caps: Caps, parent_id: Option<i64>) -> Result<()> {
+        let live = live_statuses();
+        let running: i64 = self.conn.query_row(
+            &format!("SELECT COUNT(*) FROM tasks WHERE status IN ({live})"),
+            [],
+            |row| row.get(0),
+        )?;
+        let running = running as usize;
+        if running >= caps.max_running {
+            return Err(StoreError::TooManyRunning {
+                running,
+                max: caps.max_running,
+            });
+        }
+        let Some(parent_id) = parent_id else {
+            return Ok(());
+        };
+        let children: i64 = self.conn.query_row(
+            &format!("SELECT COUNT(*) FROM tasks WHERE parent_id = ?1 AND status IN ({live})"),
+            params![parent_id],
+            |row| row.get(0),
+        )?;
+        let children = children as usize;
+        if children >= caps.max_children {
+            let parent = self
+                .get_task(parent_id)?
+                .map_or_else(|| parent_id.to_string(), |p| p.handle);
+            return Err(StoreError::TooManyChildren {
+                parent,
+                children,
+                max: caps.max_children,
+            });
+        }
+        Ok(())
     }
 
     pub fn get_task(&self, id: i64) -> Result<Option<Task>> {
@@ -376,6 +425,16 @@ fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Result<Task>> {
     }))
 }
 
+/// `'starting', 'running', ...`: the live statuses as an SQL list.
+fn live_statuses() -> String {
+    Status::ALL
+        .into_iter()
+        .filter(|status| status.is_live())
+        .map(|status| format!("'{}'", status.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,6 +468,76 @@ mod tests {
         ));
         // A failed insert releases the write lock.
         assert_eq!(store.insert_task(&new_task("x")).unwrap().handle, "x-4");
+    }
+
+    #[test]
+    fn caps_count_live_tasks_and_children() {
+        let store = Store::open_in_memory().unwrap();
+        let caps = Caps {
+            max_running: 3,
+            max_children: 1,
+        };
+        let capped = |parent_id| NewTask {
+            caps: Some(caps),
+            parent_id,
+            ..new_task("t")
+        };
+        let root = store.insert_task(&capped(None)).unwrap();
+        store.insert_task(&capped(Some(root.id))).unwrap();
+        assert!(matches!(
+            store.insert_task(&capped(Some(root.id))),
+            Err(StoreError::TooManyChildren {
+                children: 1,
+                max: 1,
+                ..
+            })
+        ));
+        store.insert_task(&capped(None)).unwrap();
+        assert!(matches!(
+            store.insert_task(&capped(None)),
+            Err(StoreError::TooManyRunning { running: 3, max: 3 })
+        ));
+        // Finished tasks don't count.
+        store.set_status(root.id, Status::Exited, Some(0)).unwrap();
+        store.insert_task(&capped(None)).unwrap();
+    }
+
+    #[test]
+    fn caps_hold_under_concurrent_inserts() {
+        const THREADS: usize = 8;
+        const MAX: usize = 3;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synto.db");
+        Store::open(&path).unwrap();
+        let barrier = std::sync::Barrier::new(THREADS);
+        let inserted = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let store = Store::open(&path).unwrap();
+                        barrier.wait();
+                        store.insert_task(&NewTask {
+                            caps: Some(Caps {
+                                max_running: MAX,
+                                max_children: MAX,
+                            }),
+                            ..new_task("t")
+                        })
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .filter(|result| match result {
+                    Ok(_) => true,
+                    Err(StoreError::TooManyRunning { .. }) => false,
+                    Err(err) => panic!("unexpected error: {err}"),
+                })
+                .count()
+        });
+        assert_eq!(inserted, MAX);
+        assert_eq!(Store::open(&path).unwrap().list_tasks().unwrap().len(), MAX);
     }
 
     #[test]
