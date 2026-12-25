@@ -129,6 +129,18 @@ pub struct NewTask {
     pub agent: String,
     pub session_id: Option<String>,
     pub parent_id: Option<i64>,
+    /// Caps checked in the same transaction as the insert, so concurrent
+    /// inserts can't all see room for one more task. `None` skips them.
+    pub caps: Option<Caps>,
+}
+
+/// Most live tasks allowed when inserting a new one (see [`NewTask::caps`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caps {
+    /// Live tasks overall.
+    pub max_running: usize,
+    /// Live children of the new task's parent.
+    pub max_children: usize,
 }
 
 /// Where a task runs.

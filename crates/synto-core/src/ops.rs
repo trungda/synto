@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use synto_mux::{Mux, PaneInfo, PaneRef, SpawnSpec, Tmux};
-use synto_store::{HandleSpec, Location, NewTask, Status, Store, Task};
+use synto_store::{Caps, HandleSpec, Location, NewTask, Status, Store, Task};
 
 use crate::agent::{LaunchContext, LaunchMode, agent_command, pane_command, reports_status};
 use crate::config::{AgentConfig, AgentKind, Config};
@@ -137,7 +137,7 @@ impl<M: Mux> Synto<M> {
             Some(parent) => Some(self.store.find(parent)?),
             None => None,
         };
-        self.check_limits(parent.as_ref())?;
+        self.check_depth(parent.as_ref())?;
         let repo = match &req.repo {
             Some(repo) => Some(worktree::repo_root(repo)?),
             None => None,
@@ -165,6 +165,10 @@ impl<M: Mux> Synto<M> {
             agent: agent_name,
             session_id,
             parent_id: parent.map(|p| p.id),
+            caps: Some(Caps {
+                max_running: self.config.limits.max_running,
+                max_children: self.config.limits.max_children,
+            }),
         })?;
 
         let mut created = Created::default();
@@ -338,40 +342,23 @@ impl<M: Mux> Synto<M> {
         Ok(pane)
     }
 
-    fn check_limits(&self, parent: Option<&Task>) -> Result<()> {
-        let tasks = self.store.list_tasks()?;
-        let limits = &self.config.limits;
-        let running = tasks.iter().filter(|t| t.status.is_live()).count();
-        if running >= limits.max_running {
-            return Err(Error::Invalid(format!(
-                "{running} tasks are running (limits.max_running = {})",
-                limits.max_running
-            )));
-        }
+    /// Fails if a child of `parent` would be nested deeper than
+    /// `limits.max_depth`. The running and children caps are checked by the
+    /// store, atomically with the insert (see [`NewTask::caps`]).
+    fn check_depth(&self, parent: Option<&Task>) -> Result<()> {
         let Some(parent) = parent else {
             return Ok(());
         };
-        let by_id: HashMap<_, _> = tasks.iter().map(|t| (t.id, t)).collect();
+        let max_depth = self.config.limits.max_depth;
         let mut depth = 1;
         let mut cursor = parent.parent_id;
         while let Some(id) = cursor {
             depth += 1;
-            cursor = by_id.get(&id).and_then(|t| t.parent_id);
+            cursor = self.store.get_task(id)?.and_then(|t| t.parent_id);
         }
-        if depth > limits.max_depth {
+        if depth > max_depth {
             return Err(Error::Invalid(format!(
-                "task would be {depth} levels deep (limits.max_depth = {})",
-                limits.max_depth
-            )));
-        }
-        let children = tasks
-            .iter()
-            .filter(|t| t.parent_id == Some(parent.id) && t.status.is_live())
-            .count();
-        if children >= limits.max_children {
-            return Err(Error::Invalid(format!(
-                "`{}` already has {children} running children (limits.max_children = {})",
-                parent.handle, limits.max_children
+                "task would be {depth} levels deep (limits.max_depth = {max_depth})"
             )));
         }
         Ok(())
