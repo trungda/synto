@@ -1,4 +1,4 @@
-//! SQLite-backed runtime state for synto: tasks, their event log and their
+//! SQLite-backed runtime state for synto: workers, their event log and their
 //! pull requests.
 //!
 //! Every synto process (the TUI, CLI commands, and the short-lived hook
@@ -9,5 +9,5 @@ mod model;
 mod schema;
 mod store;
 
-pub use model::{Caps, Event, HandleSpec, Location, NewTask, Pr, Status, Task};
+pub use model::{Caps, Event, HandleSpec, Location, NewWorker, Pr, Status, Worker};
 pub use store::{Store, StoreError, now_millis};

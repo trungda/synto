@@ -26,7 +26,7 @@ fn buffer_name() -> String {
     format!("{BUFFER_PREFIX}-{}-{n}", std::process::id())
 }
 
-/// tmux backend: every task is a window in one tmux session.
+/// tmux backend: every worker is a window in one tmux session.
 #[derive(Debug, Clone)]
 pub struct Tmux {
     /// `-L` socket name; `None` uses the default tmux server.

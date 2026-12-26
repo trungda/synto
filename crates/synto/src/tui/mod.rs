@@ -1,4 +1,4 @@
-//! The dashboard: task tree, live detail pane, and key bindings that map onto
+//! The dashboard: worker tree, live detail pane, and key bindings that map onto
 //! the same operations as the CLI.
 
 mod input;
@@ -19,9 +19,9 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 use synto_core::claude::{self, Activity, SessionStats, Subagent, TranscriptReader, Usage};
 use synto_core::ops::{DASHBOARD_WINDOW, Opened, RemoveOptions, dashboard_command};
-use synto_core::{NewTaskRequest, Synto, worktree};
+use synto_core::{NewWorkerRequest, Synto, worktree};
 use synto_mux::{Mux, PaneRef};
-use synto_store::{Event as TaskEvent, Pr, Task};
+use synto_store::{Event as WorkerEvent, Pr, Worker};
 
 use self::input::Input;
 use self::prs::{Job, PrWatcher};
@@ -39,7 +39,7 @@ const WHEEL_LINES: usize = 3;
 /// switches the current client there rather than starting a second dashboard
 /// in the current pane.
 pub fn launch(synto: &Synto) -> anyhow::Result<()> {
-    // Remember where the user started synto, so the new-task form can offer
+    // Remember where the user started synto, so the new-worker form can offer
     // that repository even when the dashboard window already existed.
     if let Ok(cwd) = std::env::current_dir() {
         let _ = std::fs::write(synto.home.launch_dir(), cwd.to_string_lossy().as_bytes());
@@ -174,9 +174,9 @@ impl NewForm {
     pub const REPO: usize = 2;
     pub const LABELS: [&'static str; 3] = ["prompt", "agent", "repo"];
     pub const HINTS: [&'static str; 3] = [
-        "what the agent should do; its first line names the task (paste works)",
+        "what the agent should do; its first line names the worker (paste works)",
         "from ~/.synto/config.toml",
-        "git repo to give the task its own worktree; blank = scratch dir",
+        "git repo to give the worker its own worktree; blank = scratch dir",
     ];
 }
 
@@ -185,11 +185,11 @@ impl NewForm {
 pub struct Repo {
     pub root: PathBuf,
     pub branch: Option<String>,
-    /// The task's own directory (the worktree synto created for it).
+    /// The worker's own directory (the worktree synto created for it).
     pub own: bool,
 }
 
-/// What the detail pane shows for the selected task.
+/// What the detail pane shows for the selected worker.
 #[derive(Default)]
 pub struct Detail {
     pub id: i64,
@@ -207,30 +207,30 @@ pub struct Detail {
     pub subagents: Vec<Subagent>,
     pub repos: Vec<Repo>,
     repos_at: Option<Instant>,
-    pub events: Vec<TaskEvent>,
+    pub events: Vec<WorkerEvent>,
 }
 
 pub struct App<'a> {
     pub synto: &'a Synto,
-    pub tasks: Vec<Task>,
-    /// Visible rows in tree order: (depth, index into `tasks`).
+    pub workers: Vec<Worker>,
+    /// Visible rows in tree order: (depth, index into `workers`).
     pub rows: Vec<(usize, usize)>,
     pub selected: usize,
     pub hide_finished: bool,
     pub detail: Detail,
     pub mode: Mode,
     pub message: Option<(String, bool)>,
-    /// Token usage and working directories per task id, from Claude
+    /// Token usage and working directories per worker id, from Claude
     /// transcripts.
     pub stats: HashMap<i64, SessionStats>,
     transcripts: TranscriptReader,
     /// Git repository containing each directory an agent worked in (`None`:
     /// not in a repository).
     repo_roots: HashMap<PathBuf, Option<PathBuf>>,
-    /// Recorded pull requests per task id.
+    /// Recorded pull requests per worker id.
     pub prs: HashMap<i64, Vec<Pr>>,
     pr_watcher: PrWatcher,
-    /// Transcripts found by session id, for tasks whose hooks never reported
+    /// Transcripts found by session id, for workers whose hooks never reported
     /// one.
     found_transcripts: HashMap<i64, PathBuf>,
     last_refresh: Instant,
@@ -241,7 +241,7 @@ impl<'a> App<'a> {
     fn new(synto: &'a Synto) -> Self {
         App {
             synto,
-            tasks: Vec::new(),
+            workers: Vec::new(),
             rows: Vec::new(),
             selected: 0,
             hide_finished: false,
@@ -259,13 +259,13 @@ impl<'a> App<'a> {
         }
     }
 
-    /// Whether a text box (new task, message, rename) has the keyboard.
+    /// Whether a text box (new worker, message, rename) has the keyboard.
     fn typing(&self) -> bool {
         matches!(self.mode, Mode::New(_) | Mode::Send(_) | Mode::Rename(_))
     }
 
-    pub fn selected_task(&self) -> Option<&Task> {
-        self.rows.get(self.selected).map(|(_, i)| &self.tasks[*i])
+    pub fn selected_worker(&self) -> Option<&Worker> {
+        self.rows.get(self.selected).map(|(_, i)| &self.workers[*i])
     }
 
     fn info(&mut self, text: impl Into<String>) {
@@ -279,26 +279,29 @@ impl<'a> App<'a> {
     fn refresh(&mut self) {
         self.last_refresh = Instant::now();
         self.dirty = false;
-        let selected_id = self.selected_task().map(|t| t.id);
-        match self.synto.tasks() {
-            Ok(tasks) => self.tasks = tasks,
+        let selected_id = self.selected_worker().map(|t| t.id);
+        match self.synto.workers() {
+            Ok(workers) => self.workers = workers,
             Err(err) => self.error(format!("refresh: {err}")),
         }
         self.refresh_stats();
         self.refresh_prs();
         let index: HashMap<i64, usize> = self
-            .tasks
+            .workers
             .iter()
             .enumerate()
             .map(|(i, t)| (t.id, i))
             .collect();
-        self.rows = tree(&self.tasks)
+        self.rows = tree(&self.workers)
             .into_iter()
             .filter(|(_, t)| !self.hide_finished || t.status.is_live())
             .map(|(depth, t)| (depth, index[&t.id]))
             .collect();
         if let Some(id) = selected_id
-            && let Some(pos) = self.rows.iter().position(|(_, i)| self.tasks[*i].id == id)
+            && let Some(pos) = self
+                .rows
+                .iter()
+                .position(|(_, i)| self.workers[*i].id == id)
         {
             self.selected = pos;
         }
@@ -306,27 +309,27 @@ impl<'a> App<'a> {
         self.refresh_detail();
     }
 
-    /// The task's Claude transcript: as reported by its hooks, else looked up
+    /// The worker's Claude transcript: as reported by its hooks, else looked up
     /// by session id.
-    fn transcript(&mut self, task: &Task) -> Option<PathBuf> {
-        if let Some(path) = &task.transcript_path {
+    fn transcript(&mut self, worker: &Worker) -> Option<PathBuf> {
+        if let Some(path) = &worker.transcript_path {
             return Some(PathBuf::from(path));
         }
-        if let Some(path) = self.found_transcripts.get(&task.id) {
+        if let Some(path) = self.found_transcripts.get(&worker.id) {
             return Some(path.clone());
         }
-        let path = self.synto.transcript(task)?;
-        self.found_transcripts.insert(task.id, path.clone());
+        let path = self.synto.transcript(worker)?;
+        self.found_transcripts.insert(worker.id, path.clone());
         Some(path)
     }
 
     fn refresh_stats(&mut self) {
-        let tasks = self.tasks.clone();
-        self.stats = tasks
+        let workers = self.workers.clone();
+        self.stats = workers
             .iter()
-            .filter_map(|task| {
-                let transcript = self.transcript(task)?;
-                Some((task.id, self.transcripts.session(&transcript)))
+            .filter_map(|worker| {
+                let transcript = self.transcript(worker)?;
+                Some((worker.id, self.transcripts.session(&transcript)))
             })
             .collect();
     }
@@ -335,8 +338,8 @@ impl<'a> App<'a> {
     /// reloads the PR list and starts the next lookup when due.
     fn refresh_prs(&mut self) {
         let mut urgent = false;
-        for (task_id, stats) in &self.stats {
-            match self.synto.record_prs(*task_id, &stats.prs) {
+        for (worker_id, stats) in &self.stats {
+            match self.synto.record_prs(*worker_id, &stats.prs) {
                 Ok(added) => urgent |= added,
                 Err(err) => {
                     self.message = Some((format!("prs: {err}"), true));
@@ -348,7 +351,7 @@ impl<'a> App<'a> {
             for found in found {
                 let _ = self
                     .synto
-                    .record_prs(found.task_id, std::slice::from_ref(&found.pr));
+                    .record_prs(found.worker_id, std::slice::from_ref(&found.pr));
                 if let Some(state) = &found.state {
                     let _ = self.synto.store.set_pr_state(
                         &found.pr.url,
@@ -361,23 +364,23 @@ impl<'a> App<'a> {
         }
         self.prs.clear();
         for pr in self.synto.store.all_prs().unwrap_or_default() {
-            self.prs.entry(pr.task_id).or_default().push(pr);
+            self.prs.entry(pr.worker_id).or_default().push(pr);
         }
         if !self.pr_watcher.due(urgent) {
             return;
         }
         let batch = self
-            .tasks
+            .workers
             .iter()
-            .filter_map(|task| {
+            .filter_map(|worker| {
                 let pushes = self
                     .stats
-                    .get(&task.id)
+                    .get(&worker.id)
                     .map(|stats| stats.pushes.clone())
                     .unwrap_or_default();
                 let known: Vec<_> = self
                     .prs
-                    .get(&task.id)
+                    .get(&worker.id)
                     .into_iter()
                     .flatten()
                     .map(|pr| {
@@ -390,7 +393,7 @@ impl<'a> App<'a> {
                     })
                     .collect();
                 (!pushes.is_empty() || !known.is_empty()).then_some(Job {
-                    task_id: task.id,
+                    worker_id: worker.id,
                     pushes,
                     known,
                 })
@@ -399,7 +402,7 @@ impl<'a> App<'a> {
         self.pr_watcher.submit(batch);
     }
 
-    /// Usage summed over every task, finished ones included.
+    /// Usage summed over every worker, finished ones included.
     pub fn total_usage(&self) -> Usage {
         let mut total = Usage::default();
         for stats in self.stats.values() {
@@ -408,16 +411,16 @@ impl<'a> App<'a> {
         total
     }
 
-    /// Git repositories the task's agent worked in, most recent first, with
+    /// Git repositories the worker's agent worked in, most recent first, with
     /// their checked-out branch. Directories outside any repository (e.g.
     /// Claude's memory dir) are skipped.
-    fn repos(&mut self, task: &Task) -> Vec<Repo> {
+    fn repos(&mut self, worker: &Worker) -> Vec<Repo> {
         let dirs = self
             .stats
-            .get(&task.id)
+            .get(&worker.id)
             .map(|stats| stats.dirs.clone())
             .unwrap_or_default();
-        let own = Path::new(&task.dir);
+        let own = Path::new(&worker.dir);
         let mut repos: Vec<Repo> = Vec::new();
         for dir in dirs.iter().rev() {
             let root = self
@@ -441,38 +444,38 @@ impl<'a> App<'a> {
     }
 
     /// Where `o` opens the editor: the repository the agent worked in most
-    /// recently, else the task's own directory.
-    fn editor_dir(&self, task: &Task) -> PathBuf {
+    /// recently, else the worker's own directory.
+    fn editor_dir(&self, worker: &Worker) -> PathBuf {
         self.detail
             .repos
             .first()
             .map(|repo| repo.root.clone())
-            .unwrap_or_else(|| PathBuf::from(&task.dir))
+            .unwrap_or_else(|| PathBuf::from(&worker.dir))
     }
 
     fn refresh_detail(&mut self) {
-        let Some(task) = self.selected_task().cloned() else {
+        let Some(worker) = self.selected_worker().cloned() else {
             self.detail = Detail::default();
             return;
         };
-        if self.detail.id != task.id {
+        if self.detail.id != worker.id {
             self.detail = Detail {
-                id: task.id,
+                id: worker.id,
                 ..Default::default()
             };
         }
-        // `refresh` just reconciled, so a live task's pane is known to exist;
+        // `refresh` just reconciled, so a live worker's pane is known to exist;
         // capturing it directly saves listing tmux's panes again.
-        let screen = task
+        let screen = worker
             .tmux_pane
             .as_deref()
-            .filter(|_| task.status.is_live())
+            .filter(|_| worker.status.is_live())
             .and_then(|pane| self.synto.mux.capture(pane, SCREEN_LINES).ok());
         if screen != self.detail.screen {
             self.detail.screen_changed = Some(Instant::now());
             self.detail.screen = screen;
         }
-        let transcript = self.transcript(&task);
+        let transcript = self.transcript(&worker);
         let transcript = transcript.as_deref();
         self.detail.activity = transcript.map(claude::read_activity).unwrap_or_default();
         self.detail.subagents = transcript.map(claude::subagents).unwrap_or_default();
@@ -482,13 +485,13 @@ impl<'a> App<'a> {
             .repos_at
             .is_none_or(|at| at.elapsed() >= REPOS_REFRESH)
         {
-            self.detail.repos = self.repos(&task);
+            self.detail.repos = self.repos(&worker);
             self.detail.repos_at = Some(Instant::now());
         }
         self.detail.events = self
             .synto
             .store
-            .recent_events(task.id, 8)
+            .recent_events(worker.id, 8)
             .unwrap_or_default();
     }
 
@@ -586,7 +589,7 @@ impl<'a> App<'a> {
 
     fn on_normal_key(&mut self, key: KeyEvent) -> Action {
         self.message = None;
-        let task = self.selected_task().cloned();
+        let worker = self.selected_worker().cloned();
         match key.code {
             KeyCode::Char('q') => return Action::Quit,
             KeyCode::Char('j') | KeyCode::Down => {
@@ -615,7 +618,7 @@ impl<'a> App<'a> {
             }
             KeyCode::Char('R') => {
                 match self.synto.resume_lost() {
-                    Ok(results) if results.is_empty() => self.info("no lost tasks to resume"),
+                    Ok(results) if results.is_empty() => self.info("no lost workers to resume"),
                     Ok(results) => {
                         let failed: Vec<String> = results
                             .iter()
@@ -625,7 +628,7 @@ impl<'a> App<'a> {
                             .collect();
                         let resumed = results.len() - failed.len();
                         if failed.is_empty() {
-                            self.info(format!("resumed {resumed} lost task(s)"));
+                            self.info(format!("resumed {resumed} lost worker(s)"));
                         } else {
                             self.error(format!("resumed {resumed}; failed {}", failed.join("; ")));
                         }
@@ -651,25 +654,28 @@ impl<'a> App<'a> {
                 });
             }
             _ => {
-                let Some(task) = task else {
+                let Some(worker) = worker else {
                     return Action::None;
                 };
-                return self.on_task_key(key, task);
+                return self.on_worker_key(key, worker);
             }
         }
         Action::None
     }
 
-    fn on_task_key(&mut self, key: KeyEvent, task: Task) -> Action {
+    fn on_worker_key(&mut self, key: KeyEvent, worker: Worker) -> Action {
         match key.code {
-            KeyCode::Enter => match self.synto.pane(&task) {
+            KeyCode::Enter => match self.synto.pane(&worker) {
                 Ok(Some(pane)) => return Action::Attach(pane),
-                Ok(None) => self.error(format!("`{}` has no pane; press r to resume", task.name())),
+                Ok(None) => self.error(format!(
+                    "`{}` has no pane; press r to resume",
+                    worker.name()
+                )),
                 Err(err) => self.error(err.to_string()),
             },
             KeyCode::Char('o') => {
-                let dir = self.editor_dir(&task);
-                match self.synto.open_editor(&task, &dir) {
+                let dir = self.editor_dir(&worker);
+                match self.synto.open_editor(&worker, &dir) {
                     Ok(Opened::Window(pane)) => return Action::Attach(pane),
                     Ok(Opened::Background) => {
                         let (editor, _) = self.synto.config.editor.resolve();
@@ -679,23 +685,23 @@ impl<'a> App<'a> {
                 }
             }
             KeyCode::Char('m') => self.mode = Mode::Send(Input::default()),
-            KeyCode::Char('e') => self.mode = Mode::Rename(Input::with(task.name())),
-            KeyCode::Char('x') => self.mode = Mode::Confirm(Confirm::Stop(task.handle)),
-            KeyCode::Char('D') => self.mode = Mode::Confirm(Confirm::Remove(task.handle)),
+            KeyCode::Char('e') => self.mode = Mode::Rename(Input::with(worker.name())),
+            KeyCode::Char('x') => self.mode = Mode::Confirm(Confirm::Stop(worker.handle)),
+            KeyCode::Char('D') => self.mode = Mode::Confirm(Confirm::Remove(worker.handle)),
             KeyCode::Char('r') => {
-                match self.synto.resume(&task.handle) {
-                    Ok(resumed) if resumed.tmux_pane == task.tmux_pane => {
-                        self.info(format!("`{}` is already running", task.name()))
+                match self.synto.resume(&worker.handle) {
+                    Ok(resumed) if resumed.tmux_pane == worker.tmux_pane => {
+                        self.info(format!("`{}` is already running", worker.name()))
                     }
-                    Ok(_) => self.info(format!("resumed `{}`", task.name())),
+                    Ok(_) => self.info(format!("resumed `{}`", worker.name())),
                     Err(err) => self.error(format!("resume: {err}")),
                 }
                 self.dirty = true;
             }
-            KeyCode::Char('d') => match self.synto.diff(&task.handle) {
+            KeyCode::Char('d') => match self.synto.diff(&worker.handle) {
                 Ok(text) => {
                     self.mode = Mode::Diff {
-                        title: format!("diff: {}", task.name()),
+                        title: format!("diff: {}", worker.name()),
                         text,
                         scroll: 0,
                     }
@@ -711,14 +717,14 @@ impl<'a> App<'a> {
         match key.code {
             KeyCode::Esc => {}
             KeyCode::Enter => {
-                let Some(task) = self.selected_task().cloned() else {
+                let Some(worker) = self.selected_worker().cloned() else {
                     return;
                 };
                 if input.value.trim().is_empty() {
                     return;
                 }
-                match self.synto.send(&task.handle, &input.value) {
-                    Ok(()) => self.info(format!("sent to `{}`", task.name())),
+                match self.synto.send(&worker.handle, &input.value) {
+                    Ok(()) => self.info(format!("sent to `{}`", worker.name())),
                     Err(err) => self.error(format!("send: {err}")),
                 }
                 self.dirty = true;
@@ -734,11 +740,11 @@ impl<'a> App<'a> {
         match key.code {
             KeyCode::Esc => {}
             KeyCode::Enter => {
-                let Some(task) = self.selected_task().cloned() else {
+                let Some(worker) = self.selected_worker().cloned() else {
                     return;
                 };
-                match self.synto.rename(&task.handle, Some(&input.value)) {
-                    Ok(task) => self.info(format!("renamed to `{}`", task.name())),
+                match self.synto.rename(&worker.handle, Some(&input.value)) {
+                    Ok(worker) => self.info(format!("renamed to `{}`", worker.name())),
                     Err(err) => self.error(format!("rename: {err}")),
                 }
                 self.dirty = true;
@@ -750,7 +756,7 @@ impl<'a> App<'a> {
         }
     }
 
-    /// Enter starts the task from any field; Tab moves between fields.
+    /// Enter starts the worker from any field; Tab moves between fields.
     fn on_new_key(&mut self, key: KeyEvent, mut form: NewForm) {
         let count = form.fields.len();
         match key.code {
@@ -776,18 +782,18 @@ impl<'a> App<'a> {
         let agent = form.fields[NewForm::AGENT].value.trim();
         let repo = form.fields[NewForm::REPO].value.trim();
         let cwd = std::env::current_dir().unwrap_or_default();
-        let task = self.synto.new_task(NewTaskRequest {
+        let worker = self.synto.new_worker(NewWorkerRequest {
             prompt: (!prompt.trim().is_empty()).then(|| prompt.clone()),
             agent: (!agent.is_empty()).then(|| agent.to_owned()),
             repo: (!repo.is_empty()).then(|| expand_path(repo, &cwd)),
             ..Default::default()
         })?;
-        self.info(format!("started `{}` in {}", task.name(), task.dir));
+        self.info(format!("started `{}` in {}", worker.name(), worker.dir));
         self.refresh();
         if let Some(pos) = self
             .rows
             .iter()
-            .position(|(_, i)| self.tasks[*i].id == task.id)
+            .position(|(_, i)| self.workers[*i].id == worker.id)
         {
             self.selected = pos;
             self.refresh_detail();

@@ -1,4 +1,4 @@
-//! Claude Code integration: per-task hook settings and transcript reading.
+//! Claude Code integration: per-worker hook settings and transcript reading.
 //!
 //! The transcript layout (`<session>.jsonl` plus
 //! `<session>/subagents/agent-<id>.{jsonl,meta.json}`) is Claude Code's
@@ -31,16 +31,16 @@ const HOOKS: &[(&str, &str, bool)] = &[
 /// Settings file passed with `claude --settings`, so only synto-launched
 /// sessions report to synto and the user's global settings stay untouched.
 ///
-/// The task and home are baked into the command rather than read from
-/// `SYNTO_TASK` / `SYNTO_HOME`: wrappers that sandbox Claude (e.g. declawd) can
+/// The worker and home are baked into the command rather than read from
+/// `SYNTO_WORKER` / `SYNTO_HOME`: wrappers that sandbox Claude (e.g. declawd) can
 /// strip the environment before hooks run.
-pub fn settings_json(synto_exe: &Path, home: &Path, task_id: i64) -> Value {
+pub fn settings_json(synto_exe: &Path, home: &Path, worker_id: i64) -> Value {
     let exe = quote(&synto_exe.to_string_lossy());
     let home = quote(&home.to_string_lossy());
     let mut hooks = serde_json::Map::new();
     for (event, arg, tool_event) in HOOKS {
         let mut entry = json!({
-            "hooks": [{ "type": "command", "command": format!("{exe} hook {arg} --task {task_id} --home {home}") }]
+            "hooks": [{ "type": "command", "command": format!("{exe} hook {arg} --worker {worker_id} --home {home}") }]
         });
         if *tool_event {
             entry["matcher"] = json!("*");
@@ -68,7 +68,10 @@ pub fn is_synto_settings(text: &str) -> bool {
                 entry["hooks"].as_array().is_some_and(|hooks| {
                     hooks.iter().all(|hook| {
                         hook["command"].as_str().is_some_and(|command| {
-                            command.contains(" hook ") && command.contains(" --task ")
+                            command.contains(" hook ")
+                                && (command.contains(" --worker ")
+                                    // Written before the rename.
+                                    || command.contains(" --task "))
                         })
                     })
                 })
@@ -558,7 +561,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 command,
-                format!("'/opt/my synto' hook {arg} --task 7 --home /h/.synto")
+                format!("'/opt/my synto' hook {arg} --worker 7 --home /h/.synto")
             );
         }
         assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "*");
@@ -736,6 +739,8 @@ To github.com:o/r.git
     fn recognises_only_its_own_settings() {
         let ours = settings_json(Path::new("/bin/synto"), Path::new("/h"), 1).to_string();
         assert!(is_synto_settings(&ours));
+        // Settings written before tasks were renamed to workers.
+        assert!(is_synto_settings(&ours.replace(" --worker ", " --task ")));
         assert!(!is_synto_settings(
             r#"{"permissions": {"allow": ["Bash"]}}"#
         ));

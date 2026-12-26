@@ -4,16 +4,16 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use synto_core::ops::{RemoveOptions, TASK_ENV};
-use synto_core::{NewTaskRequest, Synto, claude};
+use synto_core::ops::{RemoveOptions, worker_from_env};
+use synto_core::{NewWorkerRequest, Synto, claude};
 use synto_mux::Mux;
 use synto_store::Status;
 
-use crate::view::{age, glyph, task_json, tree};
+use crate::view::{age, glyph, tree, worker_json};
 
 #[derive(clap::Args)]
 pub struct NewArgs {
-    /// What the agent should do. Its first line becomes the task's title.
+    /// What the agent should do. Its first line becomes the worker's title.
     #[arg(conflicts_with = "prompt_file")]
     prompt: Option<String>,
     /// Read the initial prompt from a file (`-` for stdin).
@@ -22,7 +22,7 @@ pub struct NewArgs {
     /// Agent from config.toml (default: `default_agent`).
     #[arg(short, long)]
     agent: Option<String>,
-    /// Create a git worktree of this repository for the task.
+    /// Create a git worktree of this repository for the worker.
     #[arg(short, long)]
     repo: Option<PathBuf>,
     /// Worktree branch name (default: `synto/<handle>`).
@@ -40,13 +40,13 @@ pub struct NewArgs {
     /// Group label shown in the dashboard (default: repo name or parent's).
     #[arg(long)]
     project: Option<String>,
-    /// Parent task (default: `$SYNTO_TASK`, i.e. the task running this).
+    /// Parent worker (default: `$SYNTO_WORKER`, i.e. the worker running this).
     #[arg(long, conflicts_with = "no_parent")]
     parent: Option<String>,
-    /// Don't attach to `$SYNTO_TASK` as parent.
+    /// Don't attach to `$SYNTO_WORKER` as parent.
     #[arg(long)]
     no_parent: bool,
-    /// Jump to the new task's window.
+    /// Jump to the new worker's window.
     #[arg(long)]
     attach: bool,
 }
@@ -59,10 +59,10 @@ pub fn new(synto: &Synto, args: NewArgs) -> anyhow::Result<()> {
     };
     let parent = match (args.parent, args.no_parent) {
         (Some(parent), _) => Some(parent),
-        (None, false) => std::env::var(TASK_ENV).ok(),
+        (None, false) => worker_from_env(),
         (None, true) => None,
     };
-    let task = synto.new_task(NewTaskRequest {
+    let worker = synto.new_worker(NewWorkerRequest {
         handle: args.handle,
         agent: args.agent,
         repo: args.repo,
@@ -74,42 +74,42 @@ pub fn new(synto: &Synto, args: NewArgs) -> anyhow::Result<()> {
         parent,
     })?;
     // stdout is just the handle, so callers can `t=$(synto new "...")`.
-    println!("{}", task.handle);
+    println!("{}", worker.handle);
     eprintln!(
         "started {} (#{}, {}) in {}",
-        task.name(),
-        task.id,
-        task.agent,
-        task.dir
+        worker.name(),
+        worker.id,
+        worker.agent,
+        worker.dir
     );
     if args.attach {
-        attach(synto, &task.handle)?;
+        attach(synto, &worker.handle)?;
     }
     Ok(())
 }
 
-pub fn pr_add(synto: &Synto, task: Option<String>, url: &str) -> anyhow::Result<()> {
-    let Some(task) = task.or_else(|| std::env::var(TASK_ENV).ok()) else {
-        anyhow::bail!("which task? pass --task, or run this from inside a synto task");
+pub fn pr_add(synto: &Synto, worker: Option<String>, url: &str) -> anyhow::Result<()> {
+    let Some(worker) = worker.or_else(worker_from_env) else {
+        anyhow::bail!("which worker? pass --worker, or run this from inside a synto worker");
     };
-    let (task, pr) = synto.add_pr(&task, url)?;
-    println!("{} #{} {}", task.handle, pr.number, pr.url);
+    let (worker, pr) = synto.add_pr(&worker, url)?;
+    println!("{} #{} {}", worker.handle, pr.number, pr.url);
     Ok(())
 }
 
-pub fn pr_ls(synto: &Synto, task: Option<&str>) -> anyhow::Result<()> {
-    let tasks = synto.tasks()?;
-    let prs = match task {
-        Some(key) => synto.store.prs(synto.task(key)?.id)?,
+pub fn pr_ls(synto: &Synto, worker: Option<&str>) -> anyhow::Result<()> {
+    let workers = synto.workers()?;
+    let prs = match worker {
+        Some(key) => synto.store.prs(synto.worker(key)?.id)?,
         None => synto.store.all_prs()?,
     };
     if prs.is_empty() {
         println!("no PRs recorded");
     }
     for pr in prs {
-        let handle = tasks
+        let handle = workers
             .iter()
-            .find(|t| t.id == pr.task_id)
+            .find(|t| t.id == pr.worker_id)
             .map_or("?", |t| t.handle.as_str());
         let state = pr.state.as_deref().unwrap_or("-").to_lowercase();
         println!(
@@ -123,47 +123,47 @@ pub fn pr_ls(synto: &Synto, task: Option<&str>) -> anyhow::Result<()> {
 }
 
 pub fn ls(synto: &Synto, json: bool) -> anyhow::Result<()> {
-    let tasks = synto.tasks()?;
+    let workers = synto.workers()?;
     if json {
-        let all: Vec<_> = tasks.iter().map(task_json).collect();
+        let all: Vec<_> = workers.iter().map(worker_json).collect();
         println!("{}", serde_json::to_string_pretty(&all)?);
         return Ok(());
     }
-    if tasks.is_empty() {
-        println!("no tasks; run `synto` and press n, or `synto new \"<what to do>\"`");
+    if workers.is_empty() {
+        println!("no workers; run `synto` and press n, or `synto new \"<what to do>\"`");
         return Ok(());
     }
-    let rows: Vec<_> = tree(&tasks)
+    let rows: Vec<_> = tree(&workers)
         .into_iter()
-        .map(|(depth, task)| {
+        .map(|(depth, worker)| {
             [
-                task.id.to_string(),
+                worker.id.to_string(),
                 format!(
                     "{}{} {}",
                     "  ".repeat(depth),
-                    glyph(task.status),
-                    task.handle
+                    glyph(worker.status),
+                    worker.handle
                 ),
-                task.status.to_string(),
-                task.agent.clone(),
-                age(task.updated_at),
-                task.title.clone().unwrap_or_default(),
+                worker.status.to_string(),
+                worker.agent.clone(),
+                age(worker.updated_at),
+                worker.title.clone().unwrap_or_default(),
             ]
         })
         .collect();
-    print_table(&["#", "TASK", "STATUS", "AGENT", "AGE", "TITLE"], &rows);
+    print_table(&["#", "WORKER", "STATUS", "AGENT", "AGE", "TITLE"], &rows);
     Ok(())
 }
 
 pub fn show(synto: &Synto, key: &str, json: bool) -> anyhow::Result<()> {
     synto.reconcile()?;
-    let task = synto.task(key)?;
-    let transcript = task.transcript_path.as_deref().map(Path::new);
+    let worker = synto.worker(key)?;
+    let transcript = worker.transcript_path.as_deref().map(Path::new);
     let subagents = transcript.map(claude::subagents).unwrap_or_default();
     let activity = transcript.map(claude::read_activity).unwrap_or_default();
-    let events = synto.store.recent_events(task.id, 15)?;
+    let events = synto.store.recent_events(worker.id, 15)?;
     if json {
-        let mut value = task_json(&task);
+        let mut value = worker_json(&worker);
         value["last_text"] = activity.last_text.into();
         value["last_tool"] = activity.last_tool.into();
         value["subagents"] = subagents
@@ -183,27 +183,30 @@ pub fn show(synto: &Synto, key: &str, json: bool) -> anyhow::Result<()> {
             println!("{name:>10}  {value}");
         }
     };
-    field("task", Some(&format!("{} (#{})", task.handle, task.id)));
-    field("title", task.title.as_deref());
-    let status = match task.exit_code {
-        Some(code) if task.status == Status::Exited => format!("exited ({code})"),
-        _ => task.status.to_string(),
+    field(
+        "worker",
+        Some(&format!("{} (#{})", worker.handle, worker.id)),
+    );
+    field("title", worker.title.as_deref());
+    let status = match worker.exit_code {
+        Some(code) if worker.status == Status::Exited => format!("exited ({code})"),
+        _ => worker.status.to_string(),
     };
     field(
         "status",
-        Some(&format!("{status}, {} ago", age(task.updated_at))),
+        Some(&format!("{status}, {} ago", age(worker.updated_at))),
     );
-    field("agent", Some(&task.agent));
-    field("project", task.project.as_deref());
-    let parent = task
+    field("agent", Some(&worker.agent));
+    field("project", worker.project.as_deref());
+    let parent = worker
         .parent_id
-        .and_then(|id| synto.store.get_task(id).ok().flatten())
+        .and_then(|id| synto.store.get_worker(id).ok().flatten())
         .map(|p| p.handle);
     field("parent", parent.as_deref());
-    field("dir", Some(&task.dir));
-    field("outputs", Some(&format!("{}/outputs", task.task_dir)));
-    field("branch", task.branch.as_deref());
-    field("session", task.session_id.as_deref());
+    field("dir", Some(&worker.dir));
+    field("outputs", Some(&format!("{}/outputs", worker.worker_dir)));
+    field("branch", worker.branch.as_deref());
+    field("session", worker.session_id.as_deref());
     field("last tool", activity.last_tool.as_deref());
     if !subagents.is_empty() {
         println!("\nsub-agents:");
@@ -237,11 +240,11 @@ pub fn show(synto: &Synto, key: &str, json: bool) -> anyhow::Result<()> {
 }
 
 pub fn attach(synto: &Synto, key: &str) -> anyhow::Result<()> {
-    let task = synto.task(key)?;
-    let pane = synto.pane(&task)?.with_context(|| {
+    let worker = synto.worker(key)?;
+    let pane = synto.pane(&worker)?.with_context(|| {
         format!(
-            "task `{}` has no open pane; try `synto resume {}`",
-            task.handle, task.handle
+            "worker `{}` has no open pane; try `synto resume {}`",
+            worker.handle, worker.handle
         )
     })?;
     if !synto.mux.switch_to(&pane)? {
@@ -258,8 +261,8 @@ pub fn send(synto: &Synto, key: &str, message: &str) -> anyhow::Result<()> {
 }
 
 pub fn rename(synto: &Synto, key: &str, title: &str) -> anyhow::Result<()> {
-    let task = synto.rename(key, Some(title))?;
-    println!("{} {}", task.handle, task.name());
+    let worker = synto.rename(key, Some(title))?;
+    println!("{} {}", worker.handle, worker.name());
     Ok(())
 }
 
@@ -268,8 +271,8 @@ pub fn stop(synto: &Synto, key: &str) -> anyhow::Result<()> {
 }
 
 pub fn resume(synto: &Synto, key: &str, then_attach: bool) -> anyhow::Result<()> {
-    let task = synto.resume(key)?;
-    println!("{} {}", task.handle, task.status);
+    let worker = synto.resume(key)?;
+    println!("{} {}", worker.handle, worker.status);
     if then_attach {
         attach(synto, key)?;
     }
@@ -279,12 +282,12 @@ pub fn resume(synto: &Synto, key: &str, then_attach: bool) -> anyhow::Result<()>
 pub fn resume_lost(synto: &Synto) -> anyhow::Result<()> {
     let results = synto.resume_lost()?;
     if results.is_empty() {
-        println!("no lost tasks");
+        println!("no lost workers");
     }
     let mut failed = 0;
     for (handle, result) in results {
         match result {
-            Ok(task) => println!("{handle} {}", task.status),
+            Ok(worker) => println!("{handle} {}", worker.status),
             Err(err) => {
                 failed += 1;
                 eprintln!("{handle}: {err}");
@@ -292,7 +295,7 @@ pub fn resume_lost(synto: &Synto) -> anyhow::Result<()> {
         }
     }
     if failed > 0 {
-        anyhow::bail!("{failed} task(s) could not be resumed");
+        anyhow::bail!("{failed} worker(s) could not be resumed");
     }
     Ok(())
 }
@@ -308,35 +311,35 @@ pub fn rm(synto: &Synto, key: &str, force: bool, delete_branch: bool) -> anyhow:
 }
 
 pub fn path(synto: &Synto, key: &str, outputs: bool) -> anyhow::Result<()> {
-    let task = synto.task(key)?;
+    let worker = synto.worker(key)?;
     if outputs {
-        println!("{}/outputs", task.task_dir);
+        println!("{}/outputs", worker.worker_dir);
     } else {
-        println!("{}", task.dir);
+        println!("{}", worker.dir);
     }
     Ok(())
 }
 
-/// A task counts as stopped once it is neither starting nor running on two
+/// A worker counts as stopped once it is neither starting nor running on two
 /// consecutive polls, which skips the brief idle between a Claude session
 /// starting and its first prompt being submitted.
 pub fn wait(synto: &Synto, keys: &[String], timeout: Option<u64>) -> anyhow::Result<()> {
     let waiting: Vec<_> = keys
         .iter()
-        .map(|key| synto.task(key).map(|t| (t.id, t.handle)))
+        .map(|key| synto.worker(key).map(|t| (t.id, t.handle)))
         .collect::<Result<_, _>>()?;
     let deadline = timeout.map(|secs| Instant::now() + Duration::from_secs(secs));
     let mut settled_once = false;
     loop {
-        let tasks = synto.tasks()?;
-        let find = |id: i64| tasks.iter().find(|t| t.id == id);
+        let workers = synto.workers()?;
+        let find = |id: i64| workers.iter().find(|t| t.id == id);
         let settled = waiting.iter().all(|(id, _)| {
             find(*id).is_none_or(|t| !matches!(t.status, Status::Starting | Status::Running))
         });
         if settled && settled_once {
             for (id, handle) in &waiting {
                 match find(*id) {
-                    Some(task) => println!("{} {}", task.handle, task.status),
+                    Some(worker) => println!("{} {}", worker.handle, worker.status),
                     None => println!("{handle} removed"),
                 }
             }

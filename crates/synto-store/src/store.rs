@@ -3,18 +3,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
 
-use crate::model::{Caps, Event, HandleSpec, Location, NewTask, Pr, Status, Task};
+use crate::model::{Caps, Event, HandleSpec, Location, NewWorker, Pr, Status, Worker};
 use crate::schema::MIGRATIONS;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
-    #[error("task `{0}` already exists")]
-    TaskExists(String),
-    #[error("task `{0}` not found")]
-    TaskNotFound(String),
-    #[error("{running} tasks are running (limits.max_running = {max})")]
+    #[error("worker `{0}` already exists")]
+    WorkerExists(String),
+    #[error("worker `{0}` not found")]
+    WorkerNotFound(String),
+    #[error("{running} workers are running (limits.max_running = {max})")]
     TooManyRunning { running: usize, max: usize },
     #[error("`{parent}` already has {children} running children (limits.max_children = {max})")]
     TooManyChildren {
@@ -36,7 +36,7 @@ pub fn now_millis() -> i64 {
         .unwrap_or_default()
 }
 
-const TASK_COLUMNS: &str = "id, handle, title, project, agent, dir, task_dir, repo, branch, \
+const WORKER_COLUMNS: &str = "id, handle, title, project, agent, dir, worker_dir, repo, branch, \
                             base_ref, tmux_window, tmux_pane, status, exit_code, session_id, \
                             transcript_path, parent_id, created_at, updated_at, tmux_server";
 
@@ -79,50 +79,50 @@ impl Store {
         Ok(())
     }
 
-    /// Inserts a task in `starting` state and assigns its id and handle.
-    pub fn insert_task(&self, task: &NewTask) -> Result<Task> {
+    /// Inserts a worker in `starting` state and assigns its id and handle.
+    pub fn insert_worker(&self, worker: &NewWorker) -> Result<Worker> {
         // IMMEDIATE takes the write lock up front, so concurrent inserts
         // can't both pick the same next id.
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
-        let result = self.insert_locked(task);
+        let result = self.insert_locked(worker);
         let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
         self.conn.execute_batch(end)?;
         let id = result?;
-        self.require_task(id)
+        self.require_worker(id)
     }
 
-    fn insert_locked(&self, task: &NewTask) -> Result<i64> {
-        if let Some(caps) = task.caps {
-            self.check_caps(caps, task.parent_id)?;
+    fn insert_locked(&self, worker: &NewWorker) -> Result<i64> {
+        if let Some(caps) = worker.caps {
+            self.check_caps(caps, worker.parent_id)?;
         }
         let last: i64 = self
             .conn
             .query_row(
-                "SELECT seq FROM sqlite_sequence WHERE name = 'tasks'",
+                "SELECT seq FROM sqlite_sequence WHERE name = 'workers'",
                 [],
                 |row| row.get(0),
             )
             .optional()?
             .unwrap_or(0);
         let id = last + 1;
-        let handle = match &task.handle {
+        let handle = match &worker.handle {
             HandleSpec::Exact(handle) => handle.clone(),
             HandleSpec::Prefix(prefix) => format!("{prefix}-{id}"),
         };
         let now = now_millis();
         let inserted = self.conn.execute(
-            "INSERT INTO tasks (id, handle, title, project, agent, dir, task_dir, status, \
+            "INSERT INTO workers (id, handle, title, project, agent, dir, worker_dir, status, \
              session_id, parent_id, created_at, updated_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, '', '', ?6, ?7, ?8, ?9, ?9)",
             params![
                 id,
                 handle,
-                task.title,
-                task.project,
-                task.agent,
+                worker.title,
+                worker.project,
+                worker.agent,
                 Status::Starting.as_str(),
-                task.session_id,
-                task.parent_id,
+                worker.session_id,
+                worker.parent_id,
                 now,
             ],
         );
@@ -131,18 +131,18 @@ impl Store {
             Err(rusqlite::Error::SqliteFailure(err, _))
                 if err.code == ErrorCode::ConstraintViolation =>
             {
-                Err(StoreError::TaskExists(handle))
+                Err(StoreError::WorkerExists(handle))
             }
             Err(err) => Err(err.into()),
         }
     }
 
-    /// Fails if inserting one more live task would exceed `caps`. Runs under
+    /// Fails if inserting one more live worker would exceed `caps`. Runs under
     /// the insert's write lock, so the counts include every committed insert.
     fn check_caps(&self, caps: Caps, parent_id: Option<i64>) -> Result<()> {
         let live = live_statuses();
         let running: i64 = self.conn.query_row(
-            &format!("SELECT COUNT(*) FROM tasks WHERE status IN ({live})"),
+            &format!("SELECT COUNT(*) FROM workers WHERE status IN ({live})"),
             [],
             |row| row.get(0),
         )?;
@@ -157,14 +157,14 @@ impl Store {
             return Ok(());
         };
         let children: i64 = self.conn.query_row(
-            &format!("SELECT COUNT(*) FROM tasks WHERE parent_id = ?1 AND status IN ({live})"),
+            &format!("SELECT COUNT(*) FROM workers WHERE parent_id = ?1 AND status IN ({live})"),
             params![parent_id],
             |row| row.get(0),
         )?;
         let children = children as usize;
         if children >= caps.max_children {
             let parent = self
-                .get_task(parent_id)?
+                .get_worker(parent_id)?
                 .map_or_else(|| parent_id.to_string(), |p| p.handle);
             return Err(StoreError::TooManyChildren {
                 parent,
@@ -175,61 +175,65 @@ impl Store {
         Ok(())
     }
 
-    pub fn get_task(&self, id: i64) -> Result<Option<Task>> {
-        self.query_task("id = ?1", params![id])
+    pub fn get_worker(&self, id: i64) -> Result<Option<Worker>> {
+        self.query_worker("id = ?1", params![id])
     }
 
-    pub fn get_by_handle(&self, handle: &str) -> Result<Option<Task>> {
-        self.query_task("handle = ?1", params![handle])
+    pub fn get_by_handle(&self, handle: &str) -> Result<Option<Worker>> {
+        self.query_worker("handle = ?1", params![handle])
     }
 
-    fn query_task(&self, condition: &str, params: &[&dyn rusqlite::ToSql]) -> Result<Option<Task>> {
+    fn query_worker(
+        &self,
+        condition: &str,
+        params: &[&dyn rusqlite::ToSql],
+    ) -> Result<Option<Worker>> {
         self.conn
             .query_row(
-                &format!("SELECT {TASK_COLUMNS} FROM tasks WHERE {condition}"),
+                &format!("SELECT {WORKER_COLUMNS} FROM workers WHERE {condition}"),
                 params,
-                task_from_row,
+                worker_from_row,
             )
             .optional()?
             .transpose()
     }
 
-    pub fn require_task(&self, id: i64) -> Result<Task> {
-        self.get_task(id)?
-            .ok_or_else(|| StoreError::TaskNotFound(id.to_string()))
+    pub fn require_worker(&self, id: i64) -> Result<Worker> {
+        self.get_worker(id)?
+            .ok_or_else(|| StoreError::WorkerNotFound(id.to_string()))
     }
 
-    /// Looks a task up by numeric id (`12`) or handle (`survey-hnsw-12`).
-    pub fn find(&self, key: &str) -> Result<Task> {
+    /// Looks a worker up by numeric id (`12`) or handle (`survey-hnsw-12`).
+    pub fn find(&self, key: &str) -> Result<Worker> {
         let by_id = match key.parse::<i64>() {
-            Ok(id) => self.get_task(id)?,
+            Ok(id) => self.get_worker(id)?,
             Err(_) => None,
         };
         match by_id {
-            Some(task) => Ok(task),
+            Some(worker) => Ok(worker),
             None => self
                 .get_by_handle(key)?
-                .ok_or_else(|| StoreError::TaskNotFound(key.to_owned())),
+                .ok_or_else(|| StoreError::WorkerNotFound(key.to_owned())),
         }
     }
 
-    /// All tasks, oldest first.
-    pub fn list_tasks(&self) -> Result<Vec<Task>> {
+    /// All workers, oldest first.
+    pub fn list_workers(&self) -> Result<Vec<Worker>> {
         let mut stmt = self
             .conn
-            .prepare(&format!("SELECT {TASK_COLUMNS} FROM tasks ORDER BY id"))?;
-        let rows = stmt.query_map([], task_from_row)?;
+            .prepare(&format!("SELECT {WORKER_COLUMNS} FROM workers ORDER BY id"))?;
+        let rows = stmt.query_map([], worker_from_row)?;
         rows.map(|row| row?).collect()
     }
 
     pub fn set_location(&self, id: i64, location: &Location) -> Result<()> {
         self.update(
             id,
-            "dir = ?2, task_dir = ?3, repo = ?4, branch = ?5, base_ref = ?6",
+            "dir = ?2, worker_dir = ?3, repo = ?4, branch = ?5, base_ref = ?6",
             params![
                 id,
                 location.dir,
-                location.task_dir,
+                location.worker_dir,
                 location.repo,
                 location.branch,
                 location.base_ref,
@@ -242,7 +246,7 @@ impl Store {
         self.update(id, "title = ?2", params![id, title, now_millis()])
     }
 
-    /// Records the task's pane and the tmux server it lives on.
+    /// Records the worker's pane and the tmux server it lives on.
     pub fn set_tmux(&self, id: i64, window: &str, pane: &str, server: Option<&str>) -> Result<()> {
         self.update(
             id,
@@ -284,27 +288,27 @@ impl Store {
     fn update(&self, id: i64, assignments: &str, params: &[&dyn rusqlite::ToSql]) -> Result<()> {
         let last = params.len();
         let changed = self.conn.execute(
-            &format!("UPDATE tasks SET {assignments}, updated_at = ?{last} WHERE id = ?1"),
+            &format!("UPDATE workers SET {assignments}, updated_at = ?{last} WHERE id = ?1"),
             params,
         )?;
         if changed == 0 {
-            return Err(StoreError::TaskNotFound(id.to_string()));
+            return Err(StoreError::WorkerNotFound(id.to_string()));
         }
         Ok(())
     }
 
-    /// Records a PR for the task; `true` if it was new.
-    pub fn add_pr(&self, task_id: i64, url: &str, repo: &str, number: i64) -> Result<bool> {
+    /// Records a PR for the worker; `true` if it was new.
+    pub fn add_pr(&self, worker_id: i64, url: &str, repo: &str, number: i64) -> Result<bool> {
         let now = now_millis();
         let added = self.conn.execute(
-            "INSERT OR IGNORE INTO prs (task_id, url, repo, number, found_at, updated_at) \
+            "INSERT OR IGNORE INTO prs (worker_id, url, repo, number, found_at, updated_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-            params![task_id, url, repo, number, now],
+            params![worker_id, url, repo, number, now],
         )?;
         Ok(added > 0)
     }
 
-    /// Stores what `gh` last said about the PR at `url`, for every task that
+    /// Stores what `gh` last said about the PR at `url`, for every worker that
     /// recorded it.
     pub fn set_pr_state(
         &self,
@@ -320,25 +324,25 @@ impl Store {
         Ok(())
     }
 
-    /// The task's PRs, oldest first.
-    pub fn prs(&self, task_id: i64) -> Result<Vec<Pr>> {
-        self.query_prs("WHERE task_id = ?1", [task_id])
+    /// The worker's PRs, oldest first.
+    pub fn prs(&self, worker_id: i64) -> Result<Vec<Pr>> {
+        self.query_prs("WHERE worker_id = ?1", [worker_id])
     }
 
-    /// Every task's PRs, oldest first.
+    /// Every worker's PRs, oldest first.
     pub fn all_prs(&self) -> Result<Vec<Pr>> {
         self.query_prs("", [])
     }
 
     fn query_prs(&self, filter: &str, params: impl rusqlite::Params) -> Result<Vec<Pr>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT task_id, url, repo, number, title, state, checks, found_at FROM prs \
+            "SELECT worker_id, url, repo, number, title, state, checks, found_at FROM prs \
              {filter} ORDER BY found_at, id"
         ))?;
         let prs = stmt
             .query_map(params, |row| {
                 Ok(Pr {
-                    task_id: row.get(0)?,
+                    worker_id: row.get(0)?,
                     url: row.get(1)?,
                     repo: row.get(2)?,
                     number: row.get(3)?,
@@ -352,39 +356,41 @@ impl Store {
         Ok(prs)
     }
 
-    pub fn delete_task(&self, id: i64) -> Result<()> {
-        let changed = self.conn.execute("DELETE FROM tasks WHERE id = ?1", [id])?;
+    pub fn delete_worker(&self, id: i64) -> Result<()> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM workers WHERE id = ?1", [id])?;
         if changed == 0 {
-            return Err(StoreError::TaskNotFound(id.to_string()));
+            return Err(StoreError::WorkerNotFound(id.to_string()));
         }
         Ok(())
     }
 
     pub fn record_event(
         &self,
-        task_id: i64,
+        worker_id: i64,
         source: &str,
         kind: &str,
         payload: Option<&str>,
     ) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO events (task_id, ts, source, kind, payload) \
+            "INSERT INTO events (worker_id, ts, source, kind, payload) \
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![task_id, now_millis(), source, kind, payload],
+            params![worker_id, now_millis(), source, kind, payload],
         )?;
         Ok(())
     }
 
-    /// The most recent `limit` events for a task, newest first.
-    pub fn recent_events(&self, task_id: i64, limit: usize) -> Result<Vec<Event>> {
+    /// The most recent `limit` events for a worker, newest first.
+    pub fn recent_events(&self, worker_id: i64, limit: usize) -> Result<Vec<Event>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, task_id, ts, source, kind, payload FROM events \
-             WHERE task_id = ?1 ORDER BY ts DESC, id DESC LIMIT ?2",
+            "SELECT id, worker_id, ts, source, kind, payload FROM events \
+             WHERE worker_id = ?1 ORDER BY ts DESC, id DESC LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![task_id, limit as i64], |row| {
+        let rows = stmt.query_map(params![worker_id, limit as i64], |row| {
             Ok(Event {
                 id: row.get(0)?,
-                task_id: row.get(1)?,
+                worker_id: row.get(1)?,
                 ts: row.get(2)?,
                 source: row.get(3)?,
                 kind: row.get(4)?,
@@ -395,20 +401,20 @@ impl Store {
     }
 }
 
-fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Result<Task>> {
+fn worker_from_row(row: &Row<'_>) -> rusqlite::Result<Result<Worker>> {
     let status: String = row.get(12)?;
     let status = match status.parse::<Status>() {
         Ok(status) => status,
         Err(err) => return Ok(Err(StoreError::Corrupt(err))),
     };
-    Ok(Ok(Task {
+    Ok(Ok(Worker {
         id: row.get(0)?,
         handle: row.get(1)?,
         title: row.get(2)?,
         project: row.get(3)?,
         agent: row.get(4)?,
         dir: row.get(5)?,
-        task_dir: row.get(6)?,
+        worker_dir: row.get(6)?,
         repo: row.get(7)?,
         branch: row.get(8)?,
         base_ref: row.get(9)?,
@@ -439,8 +445,8 @@ fn live_statuses() -> String {
 mod tests {
     use super::*;
 
-    fn new_task(prefix: &str) -> NewTask {
-        NewTask {
+    fn new_worker(prefix: &str) -> NewWorker {
+        NewWorker {
             handle: HandleSpec::Prefix(prefix.to_owned()),
             agent: "claude".to_owned(),
             ..Default::default()
@@ -450,56 +456,56 @@ mod tests {
     #[test]
     fn assigns_ids_and_handles() {
         let store = Store::open_in_memory().unwrap();
-        let a = store.insert_task(&new_task("survey-hnsw")).unwrap();
-        let b = store.insert_task(&new_task("task")).unwrap();
+        let a = store.insert_worker(&new_worker("survey-hnsw")).unwrap();
+        let b = store.insert_worker(&new_worker("worker")).unwrap();
         assert_eq!((a.id, a.handle.as_str()), (1, "survey-hnsw-1"));
-        assert_eq!((b.id, b.handle.as_str()), (2, "task-2"));
+        assert_eq!((b.id, b.handle.as_str()), (2, "worker-2"));
         assert_eq!(a.status, Status::Starting);
         assert_eq!(a.name(), "survey-hnsw-1");
 
-        let exact = NewTask {
+        let exact = NewWorker {
             handle: HandleSpec::Exact("mine".to_owned()),
-            ..new_task("")
+            ..new_worker("")
         };
-        assert_eq!(store.insert_task(&exact).unwrap().handle, "mine");
+        assert_eq!(store.insert_worker(&exact).unwrap().handle, "mine");
         assert!(matches!(
-            store.insert_task(&exact),
-            Err(StoreError::TaskExists(handle)) if handle == "mine"
+            store.insert_worker(&exact),
+            Err(StoreError::WorkerExists(handle)) if handle == "mine"
         ));
         // A failed insert releases the write lock.
-        assert_eq!(store.insert_task(&new_task("x")).unwrap().handle, "x-4");
+        assert_eq!(store.insert_worker(&new_worker("x")).unwrap().handle, "x-4");
     }
 
     #[test]
-    fn caps_count_live_tasks_and_children() {
+    fn caps_count_live_workers_and_children() {
         let store = Store::open_in_memory().unwrap();
         let caps = Caps {
             max_running: 3,
             max_children: 1,
         };
-        let capped = |parent_id| NewTask {
+        let capped = |parent_id| NewWorker {
             caps: Some(caps),
             parent_id,
-            ..new_task("t")
+            ..new_worker("t")
         };
-        let root = store.insert_task(&capped(None)).unwrap();
-        store.insert_task(&capped(Some(root.id))).unwrap();
+        let root = store.insert_worker(&capped(None)).unwrap();
+        store.insert_worker(&capped(Some(root.id))).unwrap();
         assert!(matches!(
-            store.insert_task(&capped(Some(root.id))),
+            store.insert_worker(&capped(Some(root.id))),
             Err(StoreError::TooManyChildren {
                 children: 1,
                 max: 1,
                 ..
             })
         ));
-        store.insert_task(&capped(None)).unwrap();
+        store.insert_worker(&capped(None)).unwrap();
         assert!(matches!(
-            store.insert_task(&capped(None)),
+            store.insert_worker(&capped(None)),
             Err(StoreError::TooManyRunning { running: 3, max: 3 })
         ));
-        // Finished tasks don't count.
+        // Finished workers don't count.
         store.set_status(root.id, Status::Exited, Some(0)).unwrap();
-        store.insert_task(&capped(None)).unwrap();
+        store.insert_worker(&capped(None)).unwrap();
     }
 
     #[test]
@@ -516,12 +522,12 @@ mod tests {
                     scope.spawn(|| {
                         let store = Store::open(&path).unwrap();
                         barrier.wait();
-                        store.insert_task(&NewTask {
+                        store.insert_worker(&NewWorker {
                             caps: Some(Caps {
                                 max_running: MAX,
                                 max_children: MAX,
                             }),
-                            ..new_task("t")
+                            ..new_worker("t")
                         })
                     })
                 })
@@ -537,41 +543,47 @@ mod tests {
                 .count()
         });
         assert_eq!(inserted, MAX);
-        assert_eq!(Store::open(&path).unwrap().list_tasks().unwrap().len(), MAX);
+        assert_eq!(
+            Store::open(&path).unwrap().list_workers().unwrap().len(),
+            MAX
+        );
     }
 
     #[test]
     fn ids_are_never_reused() {
         let store = Store::open_in_memory().unwrap();
-        store.insert_task(&new_task("a")).unwrap();
-        let b = store.insert_task(&new_task("b")).unwrap();
-        store.delete_task(b.id).unwrap();
-        assert_eq!(store.insert_task(&new_task("c")).unwrap().handle, "c-3");
+        store.insert_worker(&new_worker("a")).unwrap();
+        let b = store.insert_worker(&new_worker("b")).unwrap();
+        store.delete_worker(b.id).unwrap();
+        assert_eq!(store.insert_worker(&new_worker("c")).unwrap().handle, "c-3");
     }
 
     #[test]
     fn find_by_id_or_handle() {
         let store = Store::open_in_memory().unwrap();
-        let task = store.insert_task(&new_task("survey")).unwrap();
-        assert_eq!(store.find("1").unwrap().id, task.id);
-        assert_eq!(store.find("survey-1").unwrap().id, task.id);
+        let worker = store.insert_worker(&new_worker("survey")).unwrap();
+        assert_eq!(store.find("1").unwrap().id, worker.id);
+        assert_eq!(store.find("survey-1").unwrap().id, worker.id);
         assert!(matches!(
             store.find("nope"),
-            Err(StoreError::TaskNotFound(_))
+            Err(StoreError::WorkerNotFound(_))
         ));
-        assert!(matches!(store.find("99"), Err(StoreError::TaskNotFound(_))));
+        assert!(matches!(
+            store.find("99"),
+            Err(StoreError::WorkerNotFound(_))
+        ));
     }
 
     #[test]
     fn updates_location_status_title_tmux_and_session() {
         let store = Store::open_in_memory().unwrap();
-        let id = store.insert_task(&new_task("a")).unwrap().id;
+        let id = store.insert_worker(&new_worker("a")).unwrap().id;
         store
             .set_location(
                 id,
                 &Location {
                     dir: "/w".to_owned(),
-                    task_dir: "/t".to_owned(),
+                    worker_dir: "/t".to_owned(),
                     branch: Some("synto/a-1".to_owned()),
                     ..Default::default()
                 },
@@ -583,25 +595,28 @@ mod tests {
         store.set_session(id, Some("sid"), None).unwrap();
         store.set_session(id, None, Some("/t.jsonl")).unwrap();
 
-        let task = store.require_task(id).unwrap();
-        assert_eq!((task.dir.as_str(), task.task_dir.as_str()), ("/w", "/t"));
-        assert_eq!(task.branch.as_deref(), Some("synto/a-1"));
-        assert_eq!(task.name(), "Survey");
-        assert_eq!(task.tmux_pane.as_deref(), Some("%1"));
-        assert_eq!(task.tmux_server.as_deref(), Some("123:456"));
-        assert_eq!((task.status, task.exit_code), (Status::Exited, Some(2)));
-        assert_eq!(task.session_id.as_deref(), Some("sid"));
-        assert_eq!(task.transcript_path.as_deref(), Some("/t.jsonl"));
+        let worker = store.require_worker(id).unwrap();
+        assert_eq!(
+            (worker.dir.as_str(), worker.worker_dir.as_str()),
+            ("/w", "/t")
+        );
+        assert_eq!(worker.branch.as_deref(), Some("synto/a-1"));
+        assert_eq!(worker.name(), "Survey");
+        assert_eq!(worker.tmux_pane.as_deref(), Some("%1"));
+        assert_eq!(worker.tmux_server.as_deref(), Some("123:456"));
+        assert_eq!((worker.status, worker.exit_code), (Status::Exited, Some(2)));
+        assert_eq!(worker.session_id.as_deref(), Some("sid"));
+        assert_eq!(worker.transcript_path.as_deref(), Some("/t.jsonl"));
         assert!(matches!(
             store.set_status(99, Status::Idle, None),
-            Err(StoreError::TaskNotFound(_))
+            Err(StoreError::WorkerNotFound(_))
         ));
     }
 
     #[test]
     fn events_are_newest_first_and_cascade() {
         let store = Store::open_in_memory().unwrap();
-        let id = store.insert_task(&new_task("a")).unwrap().id;
+        let id = store.insert_worker(&new_worker("a")).unwrap().id;
         for kind in ["start", "running", "idle"] {
             store.record_event(id, "hook", kind, None).unwrap();
         }
@@ -613,7 +628,7 @@ mod tests {
             .collect();
         assert_eq!(kinds, ["idle", "running"]);
 
-        store.delete_task(id).unwrap();
+        store.delete_worker(id).unwrap();
         assert!(store.recent_events(id, 10).unwrap().is_empty());
     }
 
@@ -623,18 +638,18 @@ mod tests {
         let path = dir.path().join("synto.db");
         Store::open(&path)
             .unwrap()
-            .insert_task(&new_task("a"))
+            .insert_worker(&new_worker("a"))
             .unwrap();
         let store = Store::open(&path).unwrap();
         assert!(store.get_by_handle("a-1").unwrap().is_some());
     }
 
     #[test]
-    fn prs_are_recorded_once_updated_and_deleted_with_the_task() {
+    fn prs_are_recorded_once_updated_and_deleted_with_the_worker() {
         let store = Store::open_in_memory().unwrap();
         let new = |handle: &str| {
             store
-                .insert_task(&NewTask {
+                .insert_worker(&NewWorker {
                     handle: HandleSpec::Exact(handle.to_owned()),
                     agent: "claude".to_owned(),
                     ..Default::default()
@@ -661,7 +676,7 @@ mod tests {
             (7, Some("Fix it"), Some("OPEN"))
         );
         assert_eq!(store.prs(b).unwrap()[0].checks.as_deref(), Some("passing"));
-        store.delete_task(a).unwrap();
+        store.delete_worker(a).unwrap();
         assert!(store.prs(a).unwrap().is_empty());
         assert_eq!(store.all_prs().unwrap().len(), 1);
     }

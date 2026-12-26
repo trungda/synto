@@ -1,6 +1,6 @@
 /// Ordered schema migrations; `PRAGMA user_version` records how many ran.
 /// Never edit a migration that has shipped; append a new one.
-pub(crate) const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
+pub(crate) const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5];
 
 /// Initial schema: tasks keyed by a user-chosen text id.
 const V1: &str = r#"
@@ -124,6 +124,22 @@ CREATE TABLE prs (
 CREATE INDEX prs_task ON prs(task_id);
 "#;
 
+/// Tasks became workers: long-lived agents the user manages, not tickets with
+/// an end. Renaming the table also renames its `sqlite_sequence` row, so ids
+/// keep counting up; foreign keys follow the renamed table.
+const V5: &str = r#"
+ALTER TABLE tasks RENAME TO workers;
+ALTER TABLE workers RENAME COLUMN task_dir TO worker_dir;
+ALTER TABLE events RENAME COLUMN task_id TO worker_id;
+ALTER TABLE prs RENAME COLUMN task_id TO worker_id;
+DROP INDEX tasks_parent;
+DROP INDEX events_task;
+DROP INDEX prs_task;
+CREATE INDEX workers_parent ON workers(parent_id);
+CREATE INDEX events_worker ON events(worker_id, ts);
+CREATE INDEX prs_worker ON prs(worker_id);
+"#;
+
 #[cfg(test)]
 mod tests {
     use rusqlite::Connection;
@@ -156,15 +172,16 @@ mod tests {
         assert_eq!((root.id, kid.id), (1, 2));
         assert_eq!(kid.parent_id, Some(1));
         assert_eq!(store.recent_events(kid.id, 10).unwrap()[0].kind, "stop");
-        // New tasks continue after the migrated ids, and cascades still work.
+        // New workers continue after the migrated ids (the V5 table rename
+        // keeps the sequence), and cascades still work.
         let next = store
-            .insert_task(&crate::NewTask {
+            .insert_worker(&crate::NewWorker {
                 agent: "claude".to_owned(),
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(next.handle, "task-3");
-        store.delete_task(kid.id).unwrap();
+        assert_eq!(next.handle, "worker-3");
+        store.delete_worker(kid.id).unwrap();
         assert!(store.recent_events(kid.id, 10).unwrap().is_empty());
     }
 }

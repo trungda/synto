@@ -60,7 +60,7 @@ fn status_style(status: Status) -> Style {
 }
 
 fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App<'_>) {
-    let count = |status| app.tasks.iter().filter(|t| t.status == status).count();
+    let count = |status| app.workers.iter().filter(|t| t.status == status).count();
     let mut spans = vec![" synto ".bold().reversed(), Span::raw("  ")];
     for status in [
         Status::Running,
@@ -95,27 +95,27 @@ fn draw_list(frame: &mut Frame<'_>, area: Rect, app: &App<'_>) {
         .rows
         .iter()
         .map(|(depth, index)| {
-            let task = &app.tasks[*index];
+            let worker = &app.workers[*index];
             let mut spans = vec![
                 Span::raw("  ".repeat(*depth)),
                 Span::styled(
-                    format!("{} ", glyph(task.status)),
-                    status_style(task.status),
+                    format!("{} ", glyph(worker.status)),
+                    status_style(worker.status),
                 ),
-                Span::raw(task.name().to_owned()),
+                Span::raw(worker.name().to_owned()),
                 Span::styled(
-                    format!("  {} · {}", task.agent, age(task.updated_at)),
+                    format!("  {} · {}", worker.agent, age(worker.updated_at)),
                     Style::new().dark_gray(),
                 ),
             ];
-            if let Some(prs) = app.prs.get(&task.id) {
+            if let Some(prs) = app.prs.get(&worker.id) {
                 let label = if prs.len() == 1 { "PR" } else { "PRs" };
                 spans.push(Span::styled(
                     format!(" · {} {label}", prs.len()),
                     Style::new().fg(Color::Magenta),
                 ));
             }
-            if task.status == Status::Waiting {
+            if worker.status == Status::Waiting {
                 spans.push(Span::styled("  needs you", status_style(Status::Waiting)));
             }
             ListItem::new(Line::from(spans))
@@ -123,7 +123,7 @@ fn draw_list(frame: &mut Frame<'_>, area: Rect, app: &App<'_>) {
         .collect();
     let empty = items.is_empty();
     let list = List::new(items)
-        .block(Block::bordered().title(" tasks "))
+        .block(Block::bordered().title(" workers "))
         .highlight_style(Style::new().add_modifier(Modifier::REVERSED))
         .highlight_symbol("▶ ");
     let mut state = ListState::default().with_selected((!empty).then_some(app.selected));
@@ -131,7 +131,7 @@ fn draw_list(frame: &mut Frame<'_>, area: Rect, app: &App<'_>) {
     if empty {
         let inner = area.inner(ratatui::layout::Margin::new(2, 1));
         frame.render_widget(
-            Paragraph::new("No tasks yet.\n\nPress n to start an agent,\nor run `synto new <id> --prompt '...'`.")
+            Paragraph::new("No workers yet.\n\nPress n to start an agent,\nor run `synto new <id> --prompt '...'`.")
                 .dark_gray(),
             inner,
         );
@@ -139,7 +139,7 @@ fn draw_list(frame: &mut Frame<'_>, area: Rect, app: &App<'_>) {
 }
 
 fn draw_detail(frame: &mut Frame<'_>, area: Rect, app: &App<'_>) {
-    let Some(task) = app.selected_task() else {
+    let Some(worker) = app.selected_worker() else {
         frame.render_widget(Block::bordered().title(" detail "), area);
         return;
     };
@@ -151,23 +151,23 @@ fn draw_detail(frame: &mut Frame<'_>, area: Rect, app: &App<'_>) {
             Span::raw(value),
         ]));
     };
-    let status = match task.exit_code {
-        Some(code) if task.status == Status::Exited => format!("exited ({code})"),
-        _ => task.status.to_string(),
+    let status = match worker.exit_code {
+        Some(code) if worker.status == Status::Exited => format!("exited ({code})"),
+        _ => worker.status.to_string(),
     };
     lines.push(Line::from(vec![
         Span::styled(
-            format!("{} ", glyph(task.status)),
-            status_style(task.status),
+            format!("{} ", glyph(worker.status)),
+            status_style(worker.status),
         ),
-        Span::styled(task.name().to_owned(), Style::new().bold()),
-        Span::styled(format!("  {status}"), status_style(task.status)),
+        Span::styled(worker.name().to_owned(), Style::new().bold()),
+        Span::styled(format!("  {status}"), status_style(worker.status)),
         Span::styled(
-            format!(" · {} ago", age(task.updated_at)),
+            format!(" · {} ago", age(worker.updated_at)),
             Style::new().dark_gray(),
         ),
     ]));
-    if task.status == Status::Starting && now_millis() - task.updated_at > 10_000 {
+    if worker.status == Status::Starting && now_millis() - worker.updated_at > 10_000 {
         lines.push(Line::styled(
             "agent hasn't reported in — check its screen below (a trust or login prompt?)",
             status_style(Status::Waiting),
@@ -175,24 +175,24 @@ fn draw_detail(frame: &mut Frame<'_>, area: Rect, app: &App<'_>) {
     }
     field(
         &mut lines,
-        "task",
-        format!("{} (#{}) · e to rename", task.handle, task.id),
+        "worker",
+        format!("{} (#{}) · e to rename", worker.handle, worker.id),
     );
-    field(&mut lines, "agent", task.agent.clone());
-    if let Some(project) = &task.project {
+    field(&mut lines, "agent", worker.agent.clone());
+    if let Some(project) = &worker.project {
         field(&mut lines, "project", project.clone());
     }
-    field(&mut lines, "dir", task.dir.clone());
-    if let Some(branch) = &task.branch {
+    field(&mut lines, "dir", worker.dir.clone());
+    if let Some(branch) = &worker.branch {
         field(&mut lines, "branch", branch.clone());
     }
-    if let Some(parent) = task
+    if let Some(parent) = worker
         .parent_id
-        .and_then(|id| app.tasks.iter().find(|t| t.id == id))
+        .and_then(|id| app.workers.iter().find(|t| t.id == id))
     {
         field(&mut lines, "parent", parent.name().to_owned());
     }
-    if let Some(stats) = app.stats.get(&task.id) {
+    if let Some(stats) = app.stats.get(&worker.id) {
         field(&mut lines, "tokens", usage(&stats.usage));
     }
     // Only worth a section when the agent left its own directory.
@@ -203,7 +203,7 @@ fn draw_detail(frame: &mut Frame<'_>, area: Rect, app: &App<'_>) {
                 value.push_str(&format!(" · {branch}"));
             }
             if repo.own {
-                value.push_str(" (task worktree)");
+                value.push_str(" (worker worktree)");
             }
             if i == 0 {
                 value.push_str("   ← latest, o opens");
@@ -222,7 +222,7 @@ fn draw_detail(frame: &mut Frame<'_>, area: Rect, app: &App<'_>) {
         );
     }
 
-    if let Some(prs) = app.prs.get(&task.id) {
+    if let Some(prs) = app.prs.get(&worker.id) {
         lines.push(Line::default());
         lines.push(Line::styled("pull requests", Style::new().bold()));
         for pr in prs {
@@ -361,7 +361,7 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App<'_>) {
             Line::from(format!(" stop `{id}`? (kills its pane; dir and worktree kept)  y / n")).yellow()
         }
         Mode::Confirm(Confirm::Remove(id)) => Line::from(format!(
-            " remove `{id}`? (pane, worktree, task dir; branch kept)  y / F force / n"
+            " remove `{id}`? (pane, worktree, worker dir; branch kept)  y / F force / n"
         ))
         .red(),
         _ => match &app.message {
@@ -401,7 +401,7 @@ fn draw_new_form(frame: &mut Frame<'_>, form: &NewForm) {
     frame.render_widget(
         Paragraph::new(lines).wrap(Wrap { trim: false }).block(
             Block::bordered()
-                .title(" new task — type what the agent should do ")
+                .title(" new worker — type what the agent should do ")
                 .title_bottom(" enter start · tab/↑↓ other fields · esc cancel "),
         ),
         area,
@@ -412,18 +412,18 @@ fn draw_help(frame: &mut Frame<'_>) {
     let area = centered(frame.area(), 70, 70);
     frame.render_widget(Clear, area);
     let text = "\
-enter   jump to the task's window (Ctrl-b 0 comes back here)
-n       start a new task: type what the agent should do, press enter
+enter   jump to the worker's window (Ctrl-b 0 comes back here)
+n       start a new worker: type what the agent should do, press enter
 o       open the repo the agent last worked in with your editor
         ([editor] in config.toml; default $VISUAL / $EDITOR / code)
 m       type a message into the agent (paste works, multi-line ok)
-e       rename the task (display name only)
-r       resume a stopped task's conversation in a new pane
-R       resume every task lost when tmux went away (crash, reboot)
+e       rename the worker (display name only)
+r       resume a stopped worker's conversation in a new pane
+R       resume every worker lost when tmux went away (crash, reboot)
 x       stop: kill the pane, keep dir / worktree / history
-d       diff of the task's worktree since it started
-D       remove: pane, worktree, task dir and history (branch kept)
-a       show / hide finished tasks
+d       diff of the worker's worktree since it started
+D       remove: pane, worktree, worker dir and history (branch kept)
+a       show / hide finished workers
 j k     move · g G top / bottom
 PgUp    scroll the screen pane back (also PgDn, Ctrl-u/d, mouse wheel);
         it pauses while scrolled and follows live again at the bottom
@@ -431,7 +431,7 @@ In text boxes: ←/→ move, Option-←/→ by word, Home/End or Ctrl-A/E, Ctrl-
 q       quit (agents keep running in tmux)
 
 Statuses: ● running  ◉ waiting for you  ○ idle  ◌ starting  ✓ exited  ✗ killed
-Claude tasks report status through hooks (or, if those never run, their
+Claude workers report status through hooks (or, if those never run, their
 transcript); other agents show running until they exit (the screen line shows when output last changed).
 
 CLI: synto new/ls/show/send/stop/resume/rm/path/wait/diff — see synto --help";

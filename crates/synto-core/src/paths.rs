@@ -45,8 +45,8 @@ impl Home {
         self.root.join("hook.log")
     }
 
-    pub fn task_dir(&self, handle: &str) -> PathBuf {
-        self.root.join("tasks").join(slug(handle))
+    pub fn worker_dir(&self, handle: &str) -> PathBuf {
+        self.root.join("workers").join(slug(handle))
     }
 
     pub fn worktree(&self, repo_name: &str, handle: &str) -> PathBuf {
@@ -61,7 +61,7 @@ pub fn slug(handle: &str) -> String {
     handle.replace('/', "-")
 }
 
-/// Directory where a task's agent writes deliverables.
-pub fn outputs_dir(task_dir: &Path) -> PathBuf {
-    task_dir.join("outputs")
+/// Directory where a worker's agent writes deliverables.
+pub fn outputs_dir(worker_dir: &Path) -> PathBuf {
+    worker_dir.join("outputs")
 }

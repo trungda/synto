@@ -1,17 +1,17 @@
-//! Turning an [`AgentConfig`] into the shell command a task's pane runs.
+//! Turning an [`AgentConfig`] into the shell command a worker's pane runs.
 
 use std::path::Path;
 
 use crate::config::{AgentConfig, AgentKind};
 use crate::shell::{file_contents, quote};
 
-/// Per-task values the command line is built from.
+/// Per-worker values the command line is built from.
 #[derive(Debug, Clone)]
 pub struct LaunchContext<'a> {
-    pub task_id: &'a str,
-    pub task_dir: &'a Path,
+    pub worker_id: &'a str,
+    pub worker_dir: &'a Path,
     pub outputs_dir: &'a Path,
-    /// File holding the initial prompt, if the task has one.
+    /// File holding the initial prompt, if the worker has one.
     pub prompt_file: Option<&'a Path>,
     /// File holding synto's instructions for the agent.
     pub system_prompt_file: Option<&'a Path>,
@@ -43,12 +43,12 @@ pub fn agent_command(agent: &AgentConfig, ctx: &LaunchContext<'_>, mode: LaunchM
 }
 
 /// The full pane command: the agent, then an exit report back to synto, then
-/// a shell left open in the task's directory so its output stays readable.
+/// a shell left open in the worker's directory so its output stays readable.
 pub fn pane_command(agent_command: &str, ctx: &LaunchContext<'_>) -> String {
     let synto = quote(&ctx.synto_exe.to_string_lossy());
     format!(
         "{agent_command}; code=$?; {synto} hook exit --code \"$code\"; \
-         printf '\\n[synto] agent exited with code %s; this is a shell in the task directory.\\n' \"$code\"; \
+         printf '\\n[synto] agent exited with code %s; this is a shell in the worker directory.\\n' \"$code\"; \
          exec \"${{SHELL:-/bin/sh}}\""
     )
 }
@@ -97,8 +97,10 @@ fn generic_command(agent: &AgentConfig, ctx: &LaunchContext<'_>, mode: LaunchMod
     };
     template
         .replace("{prompt}", &prompt)
-        .replace("{id}", &quote(ctx.task_id))
-        .replace("{task_dir}", &quote(&ctx.task_dir.to_string_lossy()))
+        .replace("{id}", &quote(ctx.worker_id))
+        .replace("{worker_dir}", &quote(&ctx.worker_dir.to_string_lossy()))
+        // The placeholder's name before tasks were renamed to workers.
+        .replace("{task_dir}", &quote(&ctx.worker_dir.to_string_lossy()))
         .replace("{outputs}", &quote(&ctx.outputs_dir.to_string_lossy()))
         .trim()
         .to_owned()
@@ -112,7 +114,7 @@ mod tests {
     use crate::config::{Config, DEFAULT_CONFIG};
 
     struct Paths {
-        task_dir: PathBuf,
+        worker_dir: PathBuf,
         outputs: PathBuf,
         prompt: PathBuf,
         system: PathBuf,
@@ -122,19 +124,19 @@ mod tests {
 
     fn paths() -> Paths {
         Paths {
-            task_dir: "/s/tasks/t".into(),
-            outputs: "/s/tasks/t/outputs".into(),
-            prompt: "/s/tasks/t/prompt.md".into(),
-            system: "/s/tasks/t/system.md".into(),
-            settings: "/s/tasks/t/claude-settings.json".into(),
+            worker_dir: "/s/workers/t".into(),
+            outputs: "/s/workers/t/outputs".into(),
+            prompt: "/s/workers/t/prompt.md".into(),
+            system: "/s/workers/t/system.md".into(),
+            settings: "/s/workers/t/claude-settings.json".into(),
             exe: "/bin/synto".into(),
         }
     }
 
     fn ctx<'a>(p: &'a Paths, with_prompt: bool) -> LaunchContext<'a> {
         LaunchContext {
-            task_id: "t",
-            task_dir: &p.task_dir,
+            worker_id: "t",
+            worker_dir: &p.worker_dir,
             outputs_dir: &p.outputs,
             prompt_file: with_prompt.then_some(p.prompt.as_path()),
             system_prompt_file: Some(&p.system),
@@ -151,13 +153,13 @@ mod tests {
         let p = paths();
         assert_eq!(
             agent_command(claude, &ctx(&p, true), LaunchMode::Start),
-            "claude --settings /s/tasks/t/claude-settings.json --session-id sid-1 \
-             --append-system-prompt \"$(cat /s/tasks/t/system.md)\" \
-             \"$(cat /s/tasks/t/prompt.md)\""
+            "claude --settings /s/workers/t/claude-settings.json --session-id sid-1 \
+             --append-system-prompt \"$(cat /s/workers/t/system.md)\" \
+             \"$(cat /s/workers/t/prompt.md)\""
         );
         assert_eq!(
             agent_command(claude, &ctx(&p, true), LaunchMode::Resume),
-            "claude --settings /s/tasks/t/claude-settings.json --resume sid-1"
+            "claude --settings /s/workers/t/claude-settings.json --resume sid-1"
         );
 
         let mut no_session = claude.clone();
@@ -165,7 +167,7 @@ mod tests {
         no_session.system_prompt = false;
         assert_eq!(
             agent_command(&no_session, &ctx(&p, false), LaunchMode::Resume),
-            "claude --settings /s/tasks/t/claude-settings.json --continue"
+            "claude --settings /s/workers/t/claude-settings.json --continue"
         );
     }
 
@@ -176,7 +178,7 @@ mod tests {
         let p = paths();
         assert_eq!(
             agent_command(codex, &ctx(&p, true), LaunchMode::Start),
-            "codex \"$(cat /s/tasks/t/prompt.md)\""
+            "codex \"$(cat /s/workers/t/prompt.md)\""
         );
         assert_eq!(
             agent_command(codex, &ctx(&p, false), LaunchMode::Start),

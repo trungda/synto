@@ -15,13 +15,13 @@ pub const DEFAULT_CONFIG: &str = r#"# synto configuration. Edit freely; synto re
 default_agent = "claude"
 
 [tmux]
-# Every task is a window in this tmux session.
+# Every worker is a window in this tmux session.
 session = "synto"
 # `tmux -L <socket>`; leave unset to use your normal tmux server.
 # socket = "synto"
 
 [editor]
-# What `o` in the dashboard opens a task's repo with; the directory is appended.
+# What `o` in the dashboard opens a worker's repo with; the directory is appended.
 # Default: $VISUAL, then $EDITOR, then `code`.
 # command = "nvim"
 # true: a terminal editor, opened in a tmux window next to the agent.
@@ -46,8 +46,8 @@ session_id = true
 system_prompt = true
 
 # kind = "generic": any terminal program. `{prompt}` expands to the prompt,
-# `{id}`, `{task_dir}` and `{outputs}` to the task's values. Status comes from
-# the process exiting; resume runs `resume` in the task's directory.
+# `{id}`, `{worker_dir}` and `{outputs}` to the worker's values. Status comes from
+# the process exiting; resume runs `resume` in the worker's directory.
 # These flags are unverified -- check each agent's `--help`.
 [agents.codex]
 kind = "generic"

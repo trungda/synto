@@ -5,25 +5,25 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use synto_core::claude::Usage;
-use synto_store::{Status, Task, now_millis};
+use synto_store::{Status, Worker, now_millis};
 
-/// Tasks in tree order (parents before their children), with depth.
-pub fn tree(tasks: &[Task]) -> Vec<(usize, &Task)> {
-    let ids: HashSet<i64> = tasks.iter().map(|t| t.id).collect();
-    let mut children: HashMap<Option<i64>, Vec<&Task>> = HashMap::new();
-    for task in tasks {
+/// Workers in tree order (parents before their children), with depth.
+pub fn tree(workers: &[Worker]) -> Vec<(usize, &Worker)> {
+    let ids: HashSet<i64> = workers.iter().map(|t| t.id).collect();
+    let mut children: HashMap<Option<i64>, Vec<&Worker>> = HashMap::new();
+    for worker in workers {
         // Orphans (parent removed) are shown at the top level.
-        let parent = task.parent_id.filter(|parent| ids.contains(parent));
-        children.entry(parent).or_default().push(task);
+        let parent = worker.parent_id.filter(|parent| ids.contains(parent));
+        children.entry(parent).or_default().push(worker);
     }
-    let mut out = Vec::with_capacity(tasks.len());
-    let mut stack: Vec<(usize, &Task)> = children
+    let mut out = Vec::with_capacity(workers.len());
+    let mut stack: Vec<(usize, &Worker)> = children
         .get(&None)
         .map(|roots| roots.iter().rev().map(|t| (0, *t)).collect())
         .unwrap_or_default();
-    while let Some((depth, task)) = stack.pop() {
-        out.push((depth, task));
-        if let Some(kids) = children.get(&Some(task.id)) {
+    while let Some((depth, worker)) = stack.pop() {
+        out.push((depth, worker));
+        if let Some(kids) = children.get(&Some(worker.id)) {
             stack.extend(kids.iter().rev().map(|t| (depth + 1, *t)));
         }
     }
@@ -92,27 +92,27 @@ pub fn age(since_ms: i64) -> String {
     }
 }
 
-pub fn task_json(task: &Task) -> Value {
+pub fn worker_json(worker: &Worker) -> Value {
     json!({
-        "id": task.id,
-        "handle": task.handle,
-        "title": task.title,
-        "name": task.name(),
-        "project": task.project,
-        "agent": task.agent,
-        "status": task.status.as_str(),
-        "exit_code": task.exit_code,
-        "dir": task.dir,
-        "task_dir": task.task_dir,
-        "outputs": format!("{}/outputs", task.task_dir),
-        "repo": task.repo,
-        "branch": task.branch,
-        "base_ref": task.base_ref,
-        "parent": task.parent_id,
-        "session_id": task.session_id,
-        "transcript": task.transcript_path,
-        "created_at": task.created_at,
-        "updated_at": task.updated_at,
+        "id": worker.id,
+        "handle": worker.handle,
+        "title": worker.title,
+        "name": worker.name(),
+        "project": worker.project,
+        "agent": worker.agent,
+        "status": worker.status.as_str(),
+        "exit_code": worker.exit_code,
+        "dir": worker.dir,
+        "worker_dir": worker.worker_dir,
+        "outputs": format!("{}/outputs", worker.worker_dir),
+        "repo": worker.repo,
+        "branch": worker.branch,
+        "base_ref": worker.base_ref,
+        "parent": worker.parent_id,
+        "session_id": worker.session_id,
+        "transcript": worker.transcript_path,
+        "created_at": worker.created_at,
+        "updated_at": worker.updated_at,
     })
 }
 
@@ -136,15 +136,15 @@ mod tests {
         assert_eq!(usage(&Usage::default()), "0 in (0% cached) · 0 out");
     }
 
-    fn task(id: i64, parent: Option<i64>) -> Task {
-        Task {
+    fn worker(id: i64, parent: Option<i64>) -> Worker {
+        Worker {
             id,
             handle: format!("t{id}"),
             project: None,
             title: None,
             agent: "claude".to_owned(),
             dir: String::new(),
-            task_dir: String::new(),
+            worker_dir: String::new(),
             repo: None,
             branch: None,
             base_ref: None,
@@ -163,15 +163,15 @@ mod tests {
 
     #[test]
     fn tree_orders_children_under_parents() {
-        let tasks = [
-            task(1, None),
-            task(2, None),
-            task(3, Some(1)),
-            task(4, Some(2)),
-            task(5, Some(3)),
-            task(6, Some(99)),
+        let workers = [
+            worker(1, None),
+            worker(2, None),
+            worker(3, Some(1)),
+            worker(4, Some(2)),
+            worker(5, Some(3)),
+            worker(6, Some(99)),
         ];
-        let order: Vec<_> = tree(&tasks)
+        let order: Vec<_> = tree(&workers)
             .into_iter()
             .map(|(depth, t)| format!("{depth}:{}", t.id))
             .collect();

@@ -1,7 +1,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-/// Lifecycle state of a task, as shown in the dashboard.
+/// Lifecycle state of a worker, as shown in the dashboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Status {
     /// Pane created, agent not yet reported in.
@@ -65,9 +65,9 @@ impl FromStr for Status {
     }
 }
 
-/// A task row: one agent running in one directory in one tmux pane.
+/// A worker row: one agent running in one directory in one tmux pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Task {
+pub struct Worker {
     /// Internal identity, assigned by SQLite.
     pub id: i64,
     /// Stable name for paths, branches and tmux windows (`survey-hnsw-12`).
@@ -78,14 +78,14 @@ pub struct Task {
     pub agent: String,
     /// Working directory the agent runs in (worktree or scratch dir).
     pub dir: String,
-    /// synto's own per-task directory (prompt, outputs, agent settings).
-    pub task_dir: String,
+    /// synto's own per-worker directory (prompt, outputs, agent settings).
+    pub worker_dir: String,
     pub repo: Option<String>,
     pub branch: Option<String>,
     pub base_ref: Option<String>,
     pub tmux_window: Option<String>,
     pub tmux_pane: Option<String>,
-    /// Identity of the tmux server holding the pane (`None` for tasks from
+    /// Identity of the tmux server holding the pane (`None` for workers from
     /// before synto recorded it).
     pub tmux_server: Option<String>,
     pub status: Status,
@@ -97,14 +97,14 @@ pub struct Task {
     pub updated_at: i64,
 }
 
-impl Task {
-    /// What to show for the task: its title, else its handle.
+impl Worker {
+    /// What to show for the worker: its title, else its handle.
     pub fn name(&self) -> &str {
         self.title.as_deref().unwrap_or(&self.handle)
     }
 }
 
-/// How a new task's handle is chosen.
+/// How a new worker's handle is chosen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HandleSpec {
     /// Use exactly this handle.
@@ -115,14 +115,14 @@ pub enum HandleSpec {
 
 impl Default for HandleSpec {
     fn default() -> Self {
-        HandleSpec::Prefix("task".to_owned())
+        HandleSpec::Prefix("worker".to_owned())
     }
 }
 
-/// Fields supplied when creating a task. Its directory is recorded later with
+/// Fields supplied when creating a worker. Its directory is recorded later with
 /// [`crate::Store::set_location`], once the handle is known.
 #[derive(Debug, Clone, Default)]
-pub struct NewTask {
+pub struct NewWorker {
     pub handle: HandleSpec,
     pub title: Option<String>,
     pub project: Option<String>,
@@ -130,33 +130,33 @@ pub struct NewTask {
     pub session_id: Option<String>,
     pub parent_id: Option<i64>,
     /// Caps checked in the same transaction as the insert, so concurrent
-    /// inserts can't all see room for one more task. `None` skips them.
+    /// inserts can't all see room for one more worker. `None` skips them.
     pub caps: Option<Caps>,
 }
 
-/// Most live tasks allowed when inserting a new one (see [`NewTask::caps`]).
+/// Most live workers allowed when inserting a new one (see [`NewWorker::caps`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Caps {
-    /// Live tasks overall.
+    /// Live workers overall.
     pub max_running: usize,
-    /// Live children of the new task's parent.
+    /// Live children of the new worker's parent.
     pub max_children: usize,
 }
 
-/// Where a task runs.
+/// Where a worker runs.
 #[derive(Debug, Clone, Default)]
 pub struct Location {
     pub dir: String,
-    pub task_dir: String,
+    pub worker_dir: String,
     pub repo: Option<String>,
     pub branch: Option<String>,
     pub base_ref: Option<String>,
 }
 
-/// A pull request recorded for a task.
+/// A pull request recorded for a worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pr {
-    pub task_id: i64,
+    pub worker_id: i64,
     pub url: String,
     /// `host/owner/name`.
     pub repo: String,
@@ -169,11 +169,11 @@ pub struct Pr {
     pub found_at: i64,
 }
 
-/// One entry of a task's append-only event log.
+/// One entry of a worker's append-only event log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
     pub id: i64,
-    pub task_id: i64,
+    pub worker_id: i64,
     pub ts: i64,
     /// Who produced the event: `hook`, `synto`, `user`.
     pub source: String,

@@ -17,7 +17,7 @@ make fmt                # cargo +nightly fmt --all + dprint fmt
 
 | crate         | role                                                                      |
 | ------------- | ------------------------------------------------------------------------- |
-| `synto-store` | SQLite state (`tasks`, `events`), migrations via `PRAGMA user_version`    |
+| `synto-store` | SQLite state (`workers`, `events`, `prs`), migrated via `user_version`    |
 | `synto-mux`   | `Mux` trait + `Tmux` backend (runs the `tmux` command)                    |
 | `synto-core`  | config, agent command building, Claude hooks/transcripts, worktrees, ops  |
 | `synto`       | binary: clap CLI (`cli.rs`), hook entry (`hook.rs`), ratatui TUI (`tui/`) |
@@ -31,9 +31,12 @@ make fmt                # cargo +nightly fmt --all + dprint fmt
   go to `$SYNTO_HOME/hook.log`.
 - Never touch the user's global agent config. Claude hooks are installed per launch via
   `--settings`.
-- Tasks have three identities: `id` (SQLite integer, AUTOINCREMENT, carried in `SYNTO_TASK`),
+- Workers have three identities: `id` (SQLite integer, AUTOINCREMENT, carried in `SYNTO_WORKER`),
   `handle` (generated from the prompt, never changes; names directories, branches and tmux
   windows) and `title` (editable display name). Never key anything outside SQLite on the title.
+- Workers were called tasks until schema V5. Agents launched before that pass `--task` to
+  `synto hook` and carry `SYNTO_TASK`, and their settings files say `--task`; keep accepting all
+  three (`alias = "task"`, `worker_from_env`, `is_synto_settings`).
 - tmux session targets are always `=<session>:`; without the colon tmux can resolve the name to a
   window in the caller's session.
 - Tests that need tmux use a private `-L` socket and kill their server on drop. Never create

@@ -14,9 +14,9 @@ const INTERVAL: Duration = Duration::from_secs(60);
 /// Branches nobody opens PRs from; looking them up only finds strangers' PRs.
 const DEFAULT_BRANCHES: &[&str] = &["main", "master"];
 
-/// One task's inputs for a lookup.
+/// One worker's inputs for a lookup.
 pub struct Job {
-    pub task_id: i64,
+    pub worker_id: i64,
     /// Branches the agent pushed, and the directory it pushed from.
     pub pushes: Vec<(PathBuf, Push)>,
     /// PRs already recorded, with whether they are still worth refreshing
@@ -24,9 +24,9 @@ pub struct Job {
     pub known: Vec<(PrRef, bool)>,
 }
 
-/// A PR found for a task, with its state when `gh` could fetch it.
+/// A PR found for a worker, with its state when `gh` could fetch it.
 pub struct Found {
-    pub task_id: i64,
+    pub worker_id: i64,
     pub pr: PrRef,
     pub state: Option<PrState>,
 }
@@ -107,7 +107,7 @@ fn look_up(batch: Vec<Job>) -> Vec<Found> {
         for (pr, refresh) in prs {
             let state = refresh.then(|| pr::fetch_state(&pr).ok()).flatten();
             found.push(Found {
-                task_id: job.task_id,
+                worker_id: job.worker_id,
                 pr,
                 state,
             });

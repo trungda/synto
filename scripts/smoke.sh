@@ -7,6 +7,10 @@ set -eu
 ROOT=$(mktemp -d "${TMPDIR:-/tmp}/synto-smoke.XXXXXX")
 SOCKET="synto-smoke-$$"
 export SYNTO_HOME="$ROOT/home"
+# A plain shell for the private tmux server and the `shell` agent: the user's
+# rc files may start another shell (e.g. fish from .bashrc), which would
+# swallow the `exit 3` below.
+export SHELL=/bin/sh
 S="$(cd "$(dirname "$0")/.." && pwd)/target/debug/synto"
 cleanup() { tmux -L "$SOCKET" kill-server 2>/dev/null || true; rm -rf "$ROOT"; }
 trap cleanup EXIT
@@ -21,7 +25,7 @@ fail() {
 }
 status() { "$S" ls --json | python3 -I -c "import json,sys; print({t['handle']: t['status'] for t in json.load(sys.stdin)}.get(sys.argv[1], 'missing'))" "$1"; }
 
-# Polls until task $1 has status $2 (up to 10s).
+# Polls until worker $1 has status $2 (up to 10s).
 expect() {
     i=0
     while [ "$(status "$1")" != "$2" ]; do
@@ -52,7 +56,7 @@ SH
 chmod +x "$ROOT/fakeclaude"
 printf '[agents.fake]\nkind = "claude"\ncommand = "%s"\n' "$ROOT/fakeclaude" >> "$SYNTO_HOME/config.toml"
 
-echo "== handles come from the prompt; tasks resolve by id or handle"
+echo "== handles come from the prompt; workers resolve by id or handle"
 h=$("$S" new "Survey HNSW on LSM" --agent shell --no-parent 2>/dev/null)
 [ "$h" = survey-hnsw-on-lsm-1 ] || fail "unexpected handle $h"
 "$S" show 1 --json | grep -q '"name": "Survey HNSW on LSM"' || fail "title not from prompt"
@@ -77,7 +81,7 @@ git -C "$REPO" add . && git -C "$REPO" -c user.email=s@s -c user.name=s commit -
 "$S" new --handle w --agent shell --repo "$REPO" --no-parent >/dev/null 2>&1
 echo two >> "$("$S" path w)/a.txt"
 "$S" diff w | grep -q '^+two' || fail "diff missing change"
-"$S" rm w >/dev/null 2>&1 && fail "rm of running task should fail"
+"$S" rm w >/dev/null 2>&1 && fail "rm of running worker should fail"
 "$S" rm w --force --delete-branch
 [ "$(status w)" = missing ] || fail "w not removed"
 git -C "$REPO" rev-parse -q --verify synto/w >/dev/null && fail "branch not deleted"
@@ -87,16 +91,16 @@ echo "== claude hooks drive status"
 expect c waiting
 expect c idle
 "$S" wait c --timeout 20 >/dev/null
-grep -q -- '--session-id' "$SYNTO_HOME/tasks/c/outputs/args.txt" || fail "no --session-id"
+grep -q -- '--session-id' "$SYNTO_HOME/workers/c/outputs/args.txt" || fail "no --session-id"
 "$S" stop c
 expect c killed
 "$S" resume c >/dev/null
 expect c waiting
-grep -q -- '--resume' "$SYNTO_HOME/tasks/c/outputs/args.txt" || fail "resume didn't pass --resume"
+grep -q -- '--resume' "$SYNTO_HOME/workers/c/outputs/args.txt" || fail "resume didn't pass --resume"
 
-echo "== parent/child via SYNTO_TASK"
+echo "== parent/child via SYNTO_WORKER"
 g_id=$("$S" show g --json | python3 -I -c "import json,sys; print(json.load(sys.stdin)['id'])")
-child=$(SYNTO_TASK=$g_id "$S" new "child work" --agent shell 2>/dev/null)
+child=$(SYNTO_WORKER=$g_id "$S" new "child work" --agent shell 2>/dev/null)
 "$S" show "$child" --json | grep -q "\"parent\": $g_id" || fail "parent not inferred"
 
 echo "== missing tmux gives an install hint"
