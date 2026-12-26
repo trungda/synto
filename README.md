@@ -181,6 +181,10 @@ running tasks. Claude tasks are told about these commands through their appended
 - A new directory may show Claude's "trust this folder" prompt: the task stays `starting` and
   the dashboard says so; answer it in the task's window.
 - Only tmux is supported; the `Mux` trait in `synto-mux` is where another backend would go.
+  Planned: a [Rex](https://flaviocopes.com/rex/) backend. Its CLI (`rex new`, `send`,
+  `capture`, `wait`, with `--json`) maps onto `Mux`, so synto would keep the task layer
+  (worktrees, limits, child tasks, PRs) and Rex would host the panes. Waiting on a Linux desktop
+  client and a stable CLI (Rex is closed source and in preview).
 - Not yet built: recipes (design → approve → implement → review, research fan-out/synthesis),
   sub-agent rows in the task tree with a transcript viewer, a project knowledge base, and
   status hooks for non-Claude agents.
