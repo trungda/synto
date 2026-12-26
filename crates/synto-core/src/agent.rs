@@ -99,8 +99,6 @@ fn generic_command(agent: &AgentConfig, ctx: &LaunchContext<'_>, mode: LaunchMod
         .replace("{prompt}", &prompt)
         .replace("{id}", &quote(ctx.worker_id))
         .replace("{worker_dir}", &quote(&ctx.worker_dir.to_string_lossy()))
-        // The placeholder's name before tasks were renamed to workers.
-        .replace("{task_dir}", &quote(&ctx.worker_dir.to_string_lossy()))
         .replace("{outputs}", &quote(&ctx.outputs_dir.to_string_lossy()))
         .trim()
         .to_owned()

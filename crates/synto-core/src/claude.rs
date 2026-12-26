@@ -90,10 +90,7 @@ pub fn is_synto_settings(text: &str) -> bool {
                 entry["hooks"].as_array().is_some_and(|hooks| {
                     hooks.iter().all(|hook| {
                         hook["command"].as_str().is_some_and(|command| {
-                            command.contains(" hook ")
-                                && (command.contains(" --worker ")
-                                    // Written before the rename.
-                                    || command.contains(" --task "))
+                            command.contains(" hook ") && command.contains(" --worker ")
                         })
                     })
                 })
@@ -909,8 +906,6 @@ To github.com:o/r.git
         )
         .to_string();
         assert!(is_synto_settings(&ours));
-        // Settings written before tasks were renamed to workers.
-        assert!(is_synto_settings(&ours.replace(" --worker ", " --task ")));
         assert!(!is_synto_settings(
             r#"{"permissions": {"allow": ["Bash"]}}"#
         ));
@@ -918,17 +913,13 @@ To github.com:o/r.git
             r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "say done"}]}]}}"#
         ));
         assert!(!is_synto_settings("not json"));
-        // Hooks alone (as written before notes permissions) are still ours;
-        // permissions beyond the notes rules are not.
-        let mut hooks_only = settings_json(
+        // Permissions beyond the notes rules make it someone else's file.
+        let mut broader = settings_json(
             Path::new("/bin/synto"),
             Path::new("/h"),
             1,
             Path::new("/h/w/notes.md"),
         );
-        hooks_only.as_object_mut().unwrap().remove("permissions");
-        assert!(is_synto_settings(&hooks_only.to_string()));
-        let mut broader = hooks_only.clone();
         broader["permissions"] = json!({"allow": ["Bash"]});
         assert!(!is_synto_settings(&broader.to_string()));
     }

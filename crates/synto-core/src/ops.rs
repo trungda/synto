@@ -20,15 +20,9 @@ use crate::{Error, Result, claude, worktree};
 /// belongs to.
 pub const WORKER_ENV: &str = "SYNTO_WORKER";
 
-/// What agents launched before workers were called workers have instead of
-/// [`WORKER_ENV`].
-const LEGACY_WORKER_ENV: &str = "SYNTO_TASK";
-
-/// The worker this process runs in, from [`WORKER_ENV`] (or its legacy name).
+/// The worker this process runs in, from [`WORKER_ENV`].
 pub fn worker_from_env() -> Option<String> {
-    std::env::var(WORKER_ENV)
-        .or_else(|_| std::env::var(LEGACY_WORKER_ENV))
-        .ok()
+    std::env::var(WORKER_ENV).ok()
 }
 
 /// tmux window that runs the dashboard.
@@ -410,12 +404,7 @@ impl<M: Mux> Synto<M> {
             if !worker.status.is_live() || worker.tmux_pane.is_none() {
                 continue;
             }
-            let pane = live.get(&worker);
-            // Workers from before servers were recorded adopt the current one.
-            if let (Some(_), None, Some(server)) = (pane, &worker.tmux_server, &live.server) {
-                self.store.set_tmux_server(worker.id, server)?;
-            }
-            match pane {
+            match live.get(&worker) {
                 Some(pane) if !pane.dead => self.status_from_transcript(&worker)?,
                 None => {
                     self.store.set_status(worker.id, Status::Killed, None)?;
@@ -1919,21 +1908,6 @@ mod tests {
         assert_eq!(f.synto.worker("stopped").unwrap().status, Status::Killed);
         assert!(f.synto.resume_lost().unwrap().is_empty());
         assert_eq!(stopped.handle, "stopped");
-    }
-
-    #[test]
-    fn workers_without_a_recorded_server_adopt_the_current_one() {
-        let f = fixture();
-        let worker = f.synto.new_worker(req("legacy", "shell")).unwrap();
-        let (window, pane) = (worker.tmux_window.unwrap(), worker.tmux_pane.unwrap());
-        f.synto
-            .store
-            .set_tmux(worker.id, &window, &pane, None)
-            .unwrap();
-        f.synto.reconcile().unwrap();
-        let worker = f.synto.worker("legacy").unwrap();
-        assert_eq!(worker.tmux_server.as_deref(), Some("server-0"));
-        assert_eq!(worker.status, Status::Running);
     }
 
     #[test]

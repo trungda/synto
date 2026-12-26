@@ -112,9 +112,8 @@ enum Command {
         event: String,
         #[arg(long)]
         code: Option<i64>,
-        /// Worker id or handle; defaults to `$SYNTO_WORKER`. `--task` is
-        /// what hook settings written before the rename pass.
-        #[arg(long, alias = "task")]
+        /// Worker id or handle; defaults to `$SYNTO_WORKER`.
+        #[arg(long)]
         worker: Option<String>,
         /// synto home; defaults to `$SYNTO_HOME`, else `~/.synto`.
         #[arg(long)]
@@ -127,7 +126,7 @@ enum PrCommand {
     /// Record a PR for a worker (default: `$SYNTO_WORKER`, the worker running this).
     Add {
         url: String,
-        #[arg(long, alias = "task")]
+        #[arg(long)]
         worker: Option<String>,
     },
     /// List recorded PRs, of one worker or all.

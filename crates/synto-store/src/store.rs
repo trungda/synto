@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
 
 use crate::model::{Caps, Event, HandleSpec, Location, NewWorker, Pr, Status, Worker};
-use crate::schema::MIGRATIONS;
+use crate::schema::{SCHEMA, SCHEMA_VERSION};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -24,6 +24,11 @@ pub enum StoreError {
     },
     #[error("corrupt row: {0}")]
     Corrupt(String),
+    #[error(
+        "the database has schema version {found}, this synto needs {SCHEMA_VERSION}; delete \
+         synto.db (and its -wal / -shm files) to start over"
+    )]
+    SchemaVersion { found: i64 },
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -47,7 +52,7 @@ pub struct Store {
 }
 
 impl Store {
-    /// Opens (creating if needed) the database at `path` and runs migrations.
+    /// Opens (creating if needed) the database at `path`.
     pub fn open(path: &Path) -> Result<Self> {
         Self::init(Connection::open(path)?)
     }
@@ -63,21 +68,27 @@ impl Store {
         conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")?;
         let mut store = Store { conn };
-        store.migrate()?;
+        store.create_schema()?;
         Ok(store)
     }
 
-    fn migrate(&mut self) -> Result<()> {
+    /// Creates the schema in a new database; refuses one made for another
+    /// schema version (there are no migrations).
+    fn create_schema(&mut self) -> Result<()> {
         let version: i64 = self
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        for (index, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
-            let tx = self.conn.transaction()?;
-            tx.execute_batch(sql)?;
-            tx.pragma_update(None, "user_version", index as i64 + 1)?;
-            tx.commit()?;
+        match version {
+            SCHEMA_VERSION => Ok(()),
+            0 => {
+                let tx = self.conn.transaction()?;
+                tx.execute_batch(SCHEMA)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                tx.commit()?;
+                Ok(())
+            }
+            found => Err(StoreError::SchemaVersion { found }),
         }
-        Ok(())
     }
 
     /// Inserts a worker in `starting` state and assigns its id and handle.
@@ -254,10 +265,6 @@ impl Store {
             "tmux_window = ?2, tmux_pane = ?3, tmux_server = ?4",
             params![id, window, pane, server, now_millis()],
         )
-    }
-
-    pub fn set_tmux_server(&self, id: i64, server: &str) -> Result<()> {
-        self.update(id, "tmux_server = ?2", params![id, server, now_millis()])
     }
 
     pub fn set_status(&self, id: i64, status: Status, exit_code: Option<i64>) -> Result<()> {
@@ -625,6 +632,22 @@ mod tests {
         let worker = store.require_worker(id).unwrap();
         assert_eq!(worker.session_id.as_deref(), Some("new"));
         assert_eq!(worker.transcript_path, None);
+    }
+
+    #[test]
+    fn databases_for_another_schema_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synto.db");
+        Store::open(&path).unwrap();
+        // Reopening a database this version made is fine.
+        Store::open(&path).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .pragma_update(None, "user_version", 6)
+            .unwrap();
+        let err = Store::open(&path).err().unwrap();
+        assert!(matches!(err, StoreError::SchemaVersion { found: 6 }));
+        assert!(err.to_string().contains("delete synto.db"), "{err}");
     }
 
     #[test]

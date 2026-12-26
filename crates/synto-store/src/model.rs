@@ -85,8 +85,8 @@ pub struct Worker {
     pub base_ref: Option<String>,
     pub tmux_window: Option<String>,
     pub tmux_pane: Option<String>,
-    /// Identity of the tmux server holding the pane (`None` for workers from
-    /// before synto recorded it).
+    /// Identity of the tmux server holding the pane (`None` until it first
+    /// runs).
     pub tmux_server: Option<String>,
     pub status: Status,
     pub exit_code: Option<i64>,
