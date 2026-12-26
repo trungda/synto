@@ -1,23 +1,29 @@
-//! Task operations shared by the CLI and the TUI.
+//! Worker operations shared by the CLI and the TUI.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use synto_mux::{Mux, PaneInfo, PaneRef, SpawnSpec, Tmux};
-use synto_store::{Caps, HandleSpec, Location, NewTask, Status, Store, Task};
+use synto_store::{Caps, HandleSpec, Location, NewWorker, Status, Store, Worker, now_millis};
 
 use crate::agent::{LaunchContext, LaunchMode, agent_command, pane_command, reports_status};
 use crate::config::{AgentConfig, AgentKind, Config};
 use crate::error::IoContext;
-use crate::paths::{Home, outputs_dir};
+use crate::paths::{Home, notes_file, outputs_dir};
 use crate::pr::PrRef;
 use crate::shell::quote;
 use crate::{Error, Result, claude, worktree};
 
-/// Environment variable holding the numeric id of the task an agent process
+/// Environment variable holding the numeric id of the worker an agent process
 /// belongs to.
-pub const TASK_ENV: &str = "SYNTO_TASK";
+pub const WORKER_ENV: &str = "SYNTO_WORKER";
+
+/// The worker this process runs in, from [`WORKER_ENV`].
+pub fn worker_from_env() -> Option<String> {
+    std::env::var(WORKER_ENV).ok()
+}
 
 /// tmux window that runs the dashboard.
 pub const DASHBOARD_WINDOW: &str = "dash";
@@ -33,6 +39,21 @@ pub fn dashboard_command(exe: &Path, root: &Path) -> String {
 
 const PROMPT_FILE: &str = "prompt.md";
 const SYSTEM_PROMPT_FILE: &str = "system-prompt.md";
+/// First prompt of the fresh conversation a refresh starts.
+const REFRESH_PROMPT_FILE: &str = "refresh-prompt.md";
+
+/// A refresh mark older than this belongs to a refresher that died; another
+/// refresh may take over.
+const REFRESH_STALE_MS: i64 = 60 * 60 * 1000;
+/// Longest a refresh waits for the worker to finish its turn, and then for
+/// the checkpoint turn.
+const TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// After a failed refresh, auto-refresh holds off this long before retrying.
+const AUTO_RETRY_MS: i64 = 30 * 60 * 1000;
+#[cfg(not(test))]
+const POLL: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const POLL: Duration = Duration::from_millis(10);
 const CLAUDE_SETTINGS_FILE: &str = "claude-settings.json";
 /// Project-local Claude settings, relative to the agent's directory.
 const CLAUDE_LOCAL_SETTINGS_FILE: &str = ".claude/settings.local.json";
@@ -46,9 +67,9 @@ pub enum Opened {
     Background,
 }
 
-/// Everything is optional: a task can be started from just a prompt.
+/// Everything is optional: a worker can be started from just a prompt.
 #[derive(Debug, Clone, Default)]
-pub struct NewTaskRequest {
+pub struct NewWorkerRequest {
     pub prompt: Option<String>,
     /// Display name; defaults to the prompt's first line.
     pub title: Option<String>,
@@ -64,15 +85,21 @@ pub struct NewTaskRequest {
     /// Commit the worktree branch starts from; defaults to the repo's `HEAD`.
     pub base: Option<String>,
     pub project: Option<String>,
-    /// Parent task, by id or handle.
+    /// Parent worker, by id or handle.
     pub parent: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RefreshOptions {
+    /// Restart right away, without asking the worker to update its notes.
+    pub now: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RemoveOptions {
     /// Remove even if the agent is running or the worktree is dirty.
     pub force: bool,
-    /// Also delete the task's git branch.
+    /// Also delete the worker's git branch.
     pub delete_branch: bool,
 }
 
@@ -115,16 +142,16 @@ impl<M: Mux> Synto<M> {
         }
     }
 
-    /// The task's Claude transcript: as reported by its hooks, else looked up
+    /// The worker's Claude transcript: as reported by its hooks, else looked up
     /// by session id.
-    pub fn transcript(&self, task: &Task) -> Option<PathBuf> {
-        if let Some(path) = &task.transcript_path {
+    pub fn transcript(&self, worker: &Worker) -> Option<PathBuf> {
+        if let Some(path) = &worker.transcript_path {
             return Some(PathBuf::from(path));
         }
-        claude::find_transcript(self.claude_dir.as_deref()?, task.session_id.as_deref()?)
+        claude::find_transcript(self.claude_dir.as_deref()?, worker.session_id.as_deref()?)
     }
 
-    pub fn new_task(&self, req: NewTaskRequest) -> Result<Task> {
+    pub fn new_worker(&self, req: NewWorkerRequest) -> Result<Worker> {
         if let Some(handle) = &req.handle {
             validate_handle(handle)?;
         }
@@ -158,7 +185,7 @@ impl<M: Mux> Synto<M> {
             .or_else(|| repo.as_deref().map(dir_name));
         let session_id = (agent.kind == AgentKind::Claude && agent.session_id)
             .then(|| uuid::Uuid::new_v4().to_string());
-        let task = self.store.insert_task(&NewTask {
+        let worker = self.store.insert_worker(&NewWorker {
             handle,
             title,
             project,
@@ -172,32 +199,32 @@ impl<M: Mux> Synto<M> {
         })?;
 
         let mut created = Created::default();
-        let result = self.create(&task, &req, repo.as_deref(), &agent, &mut created);
+        let result = self.create(&worker, &req, repo.as_deref(), &agent, &mut created);
         if result.is_err() {
             created.undo();
-            let _ = self.store.delete_task(task.id);
+            let _ = self.store.delete_worker(worker.id);
         }
         result
     }
 
     fn create(
         &self,
-        task: &Task,
-        req: &NewTaskRequest,
+        worker: &Worker,
+        req: &NewWorkerRequest,
         repo: Option<&Path>,
         agent: &AgentConfig,
         created: &mut Created,
-    ) -> Result<Task> {
-        let task_dir = self.home.task_dir(&task.handle);
-        if task_dir.exists() {
+    ) -> Result<Worker> {
+        let worker_dir = self.home.worker_dir(&worker.handle);
+        if worker_dir.exists() {
             return Err(Error::Invalid(format!(
-                "{} already exists (left over from an earlier task?)",
-                task_dir.display()
+                "{} already exists (left over from an earlier worker?)",
+                worker_dir.display()
             )));
         }
-        let outputs = outputs_dir(&task_dir);
+        let outputs = outputs_dir(&worker_dir);
         create_dir(&outputs)?;
-        created.task_dir = Some(task_dir.clone());
+        created.worker_dir = Some(worker_dir.clone());
 
         let location = match repo {
             Some(root) => {
@@ -205,8 +232,8 @@ impl<M: Mux> Synto<M> {
                 let branch = req
                     .branch
                     .clone()
-                    .unwrap_or_else(|| format!("synto/{}", task.handle));
-                let path = self.home.worktree(&dir_name(root), &task.handle);
+                    .unwrap_or_else(|| format!("synto/{}", worker.handle));
+                let path = self.home.worktree(&dir_name(root), &worker.handle);
                 if let Some(parent) = path.parent() {
                     create_dir(parent)?;
                 }
@@ -214,36 +241,36 @@ impl<M: Mux> Synto<M> {
                 created.worktree = Some((root.to_path_buf(), path.clone(), branch.clone()));
                 Location {
                     dir: path_string(&path),
-                    task_dir: path_string(&task_dir),
+                    worker_dir: path_string(&worker_dir),
                     repo: Some(path_string(root)),
                     branch: Some(branch),
                     base_ref: Some(base),
                 }
             }
             None => {
-                let work = task_dir.join("work");
+                let work = worker_dir.join("work");
                 create_dir(&work)?;
                 Location {
                     dir: path_string(&work),
-                    task_dir: path_string(&task_dir),
+                    worker_dir: path_string(&worker_dir),
                     ..Default::default()
                 }
             }
         };
-        self.store.set_location(task.id, &location)?;
+        self.store.set_location(worker.id, &location)?;
 
         let prompt_file = match &req.prompt {
-            Some(prompt) => Some(write_file(&task_dir.join(PROMPT_FILE), prompt)?),
+            Some(prompt) => Some(write_file(&worker_dir.join(PROMPT_FILE), prompt)?),
             None => None,
         };
         let system_prompt_file = write_file(
-            &task_dir.join(SYSTEM_PROMPT_FILE),
-            &system_prompt(&task.handle, &outputs),
+            &worker_dir.join(SYSTEM_PROMPT_FILE),
+            &system_prompt(&worker.handle, &outputs, &notes_file(&worker_dir)),
         )?;
         let settings_file = match agent.kind {
             AgentKind::Claude => Some(self.write_claude_settings(
-                task.id,
-                &task_dir,
+                worker.id,
+                &worker_dir,
                 Path::new(&location.dir),
                 location.repo.is_some(),
             )?),
@@ -251,27 +278,28 @@ impl<M: Mux> Synto<M> {
         };
 
         let ctx = LaunchContext {
-            task_id: &task.handle,
-            task_dir: &task_dir,
+            worker_id: &worker.handle,
+            worker_dir: &worker_dir,
             outputs_dir: &outputs,
             prompt_file: prompt_file.as_deref(),
             system_prompt_file: Some(&system_prompt_file),
             settings_file: settings_file.as_deref(),
-            session_id: task.session_id.as_deref(),
+            session_id: worker.session_id.as_deref(),
             synto_exe: &self.exe,
         };
         self.launch(
-            task,
+            worker,
             agent,
             Path::new(&location.dir),
             &ctx,
             LaunchMode::Start,
         )?;
-        self.store.record_event(task.id, "synto", "created", None)?;
-        Ok(self.store.require_task(task.id)?)
+        self.store
+            .record_event(worker.id, "synto", "created", None)?;
+        Ok(self.store.require_worker(worker.id)?)
     }
 
-    /// Writes Claude's hook settings to the task dir (passed with `--settings`)
+    /// Writes Claude's hook settings to the worker dir (passed with `--settings`)
     /// and to the agent dir's `.claude/settings.local.json`. Wrappers such as
     /// declawd pass their own `--settings`, which replaces synto's; project
     /// settings are merged instead, so the hooks load either way (Claude
@@ -279,15 +307,16 @@ impl<M: Mux> Synto<M> {
     /// write is left alone.
     fn write_claude_settings(
         &self,
-        task_id: i64,
-        task_dir: &Path,
+        worker_id: i64,
+        worker_dir: &Path,
         dir: &Path,
         in_repo: bool,
     ) -> Result<PathBuf> {
         let settings = serde_json::to_string_pretty(&claude::settings_json(
             &self.exe,
             self.home.root(),
-            task_id,
+            worker_id,
+            &notes_file(worker_dir),
         ))
         .unwrap_or_default();
         let local = dir.join(CLAUDE_LOCAL_SETTINGS_FILE);
@@ -304,12 +333,12 @@ impl<M: Mux> Synto<M> {
             }
             write_file(&local, &settings)?;
         }
-        write_file(&task_dir.join(CLAUDE_SETTINGS_FILE), &settings)
+        write_file(&worker_dir.join(CLAUDE_SETTINGS_FILE), &settings)
     }
 
     fn launch(
         &self,
-        task: &Task,
+        worker: &Worker,
         agent: &AgentConfig,
         dir: &Path,
         ctx: &LaunchContext<'_>,
@@ -317,35 +346,39 @@ impl<M: Mux> Synto<M> {
     ) -> Result<PaneRef> {
         let command = pane_command(&agent_command(agent, ctx, mode), ctx);
         let mut env = vec![
-            (TASK_ENV.to_owned(), task.id.to_string()),
+            (WORKER_ENV.to_owned(), worker.id.to_string()),
             ("SYNTO_HOME".to_owned(), path_string(self.home.root())),
             ("SYNTO_OUTPUTS".to_owned(), path_string(ctx.outputs_dir)),
+            (
+                "SYNTO_NOTES".to_owned(),
+                path_string(&notes_file(ctx.worker_dir)),
+            ),
         ];
         if let Ok(path) = std::env::var("PATH") {
             env.push(("PATH".to_owned(), path));
         }
         let pane = self.mux.spawn(&SpawnSpec {
-            name: &task.handle,
+            name: &worker.handle,
             dir,
             command: &command,
             env: &env,
         })?;
         let server = self.mux.server_id()?;
         self.store
-            .set_tmux(task.id, &pane.window, &pane.pane, server.as_deref())?;
+            .set_tmux(worker.id, &pane.window, &pane.pane, server.as_deref())?;
         let status = if reports_status(agent) {
             Status::Starting
         } else {
             Status::Running
         };
-        self.store.set_status(task.id, status, None)?;
+        self.store.set_status(worker.id, status, None)?;
         Ok(pane)
     }
 
     /// Fails if a child of `parent` would be nested deeper than
     /// `limits.max_depth`. The running and children caps are checked by the
-    /// store, atomically with the insert (see [`NewTask::caps`]).
-    fn check_depth(&self, parent: Option<&Task>) -> Result<()> {
+    /// store, atomically with the insert (see [`NewWorker::caps`]).
+    fn check_depth(&self, parent: Option<&Worker>) -> Result<()> {
         let Some(parent) = parent else {
             return Ok(());
         };
@@ -354,11 +387,11 @@ impl<M: Mux> Synto<M> {
         let mut cursor = parent.parent_id;
         while let Some(id) = cursor {
             depth += 1;
-            cursor = self.store.get_task(id)?.and_then(|t| t.parent_id);
+            cursor = self.store.get_worker(id)?.and_then(|t| t.parent_id);
         }
         if depth > max_depth {
             return Err(Error::Invalid(format!(
-                "task would be {depth} levels deep (limits.max_depth = {max_depth})"
+                "worker would be {depth} levels deep (limits.max_depth = {max_depth})"
             )));
         }
         Ok(())
@@ -367,26 +400,21 @@ impl<M: Mux> Synto<M> {
     /// Brings stored statuses in line with the panes that actually exist.
     pub fn reconcile(&self) -> Result<()> {
         let live = self.live_panes()?;
-        for task in self.store.list_tasks()? {
-            if !task.status.is_live() || task.tmux_pane.is_none() {
+        for worker in self.store.list_workers()? {
+            if !worker.status.is_live() || worker.tmux_pane.is_none() {
                 continue;
             }
-            let pane = live.get(&task);
-            // Tasks from before servers were recorded adopt the current one.
-            if let (Some(_), None, Some(server)) = (pane, &task.tmux_server, &live.server) {
-                self.store.set_tmux_server(task.id, server)?;
-            }
-            match pane {
-                Some(pane) if !pane.dead => self.status_from_transcript(&task)?,
+            match live.get(&worker) {
+                Some(pane) if !pane.dead => self.status_from_transcript(&worker)?,
                 None => {
-                    self.store.set_status(task.id, Status::Killed, None)?;
+                    self.store.set_status(worker.id, Status::Killed, None)?;
                     self.store
-                        .record_event(task.id, "synto", "pane-gone", None)?;
+                        .record_event(worker.id, "synto", "pane-gone", None)?;
                 }
                 Some(pane) if pane.dead => {
-                    self.store.set_status(task.id, Status::Exited, None)?;
+                    self.store.set_status(worker.id, Status::Exited, None)?;
                     self.store
-                        .record_event(task.id, "synto", "pane-dead", None)?;
+                        .record_event(worker.id, "synto", "pane-dead", None)?;
                 }
                 Some(_) => {}
             }
@@ -394,21 +422,21 @@ impl<M: Mux> Synto<M> {
         Ok(())
     }
 
-    /// Status fallback for Claude tasks whose hooks never reported in (they
+    /// Status fallback for Claude workers whose hooks never reported in (they
     /// set the transcript path on session start): idle or running, from the
     /// end of the transcript found by session id. Hooks stay authoritative
     /// whenever they work.
-    fn status_from_transcript(&self, task: &Task) -> Result<()> {
+    fn status_from_transcript(&self, worker: &Worker) -> Result<()> {
         let claude = self
             .config
             .agents
-            .get(&task.agent)
+            .get(&worker.agent)
             .is_some_and(|agent| agent.kind == AgentKind::Claude);
-        if !claude || task.transcript_path.is_some() {
+        if !claude || worker.transcript_path.is_some() {
             return Ok(());
         }
         let Some(working) = self
-            .transcript(task)
+            .transcript(worker)
             .and_then(|transcript| claude::is_working(&transcript))
         else {
             return Ok(());
@@ -418,86 +446,86 @@ impl<M: Mux> Synto<M> {
         } else {
             Status::Idle
         };
-        if status != task.status {
-            self.store.set_status(task.id, status, task.exit_code)?;
+        if status != worker.status {
+            self.store.set_status(worker.id, status, worker.exit_code)?;
             self.store
-                .record_event(task.id, "transcript", status.as_str(), None)?;
+                .record_event(worker.id, "transcript", status.as_str(), None)?;
         }
         Ok(())
     }
 
-    /// Reconciles, then returns all tasks oldest first.
-    pub fn tasks(&self) -> Result<Vec<Task>> {
+    /// Reconciles, then returns all workers oldest first.
+    pub fn workers(&self) -> Result<Vec<Worker>> {
         self.reconcile()?;
-        Ok(self.store.list_tasks()?)
+        Ok(self.store.list_workers()?)
     }
 
-    /// Looks a task up by numeric id or handle.
-    pub fn task(&self, key: &str) -> Result<Task> {
+    /// Looks a worker up by numeric id or handle.
+    pub fn worker(&self, key: &str) -> Result<Worker> {
         Ok(self.store.find(key)?)
     }
 
-    /// Sets (or with `None`, clears) the task's display name.
-    pub fn rename(&self, key: &str, title: Option<&str>) -> Result<Task> {
-        let task = self.task(key)?;
+    /// Sets (or with `None`, clears) the worker's display name.
+    pub fn rename(&self, key: &str, title: Option<&str>) -> Result<Worker> {
+        let worker = self.worker(key)?;
         let title = title.map(str::trim).filter(|t| !t.is_empty());
-        self.store.set_title(task.id, title)?;
-        Ok(self.store.require_task(task.id)?)
+        self.store.set_title(worker.id, title)?;
+        Ok(self.store.require_worker(worker.id)?)
     }
 
-    /// The task's pane, if it still exists.
-    pub fn pane(&self, task: &Task) -> Result<Option<PaneRef>> {
-        let (Some(window), Some(pane)) = (&task.tmux_window, &task.tmux_pane) else {
+    /// The worker's pane, if it still exists.
+    pub fn pane(&self, worker: &Worker) -> Result<Option<PaneRef>> {
+        let (Some(window), Some(pane)) = (&worker.tmux_window, &worker.tmux_pane) else {
             return Ok(None);
         };
-        let exists = self.live_panes()?.get(task).is_some();
+        let exists = self.live_panes()?.get(worker).is_some();
         Ok(exists.then(|| PaneRef {
             window: window.clone(),
             pane: pane.clone(),
         }))
     }
 
-    /// Resumes every task whose pane disappeared without the user stopping it
-    /// (the tmux server died, e.g. a crash or reboot), oldest first. Tasks
-    /// stopped with `stop` stay stopped. Each result is paired with the task's
+    /// Resumes every worker whose pane disappeared without the user stopping it
+    /// (the tmux server died, e.g. a crash or reboot), oldest first. Workers
+    /// stopped with `stop` stay stopped. Each result is paired with the worker's
     /// handle so one failure doesn't hide the rest.
-    pub fn resume_lost(&self) -> Result<Vec<(String, Result<Task>)>> {
+    pub fn resume_lost(&self) -> Result<Vec<(String, Result<Worker>)>> {
         self.reconcile()?;
         let mut results = Vec::new();
-        for task in self.store.list_tasks()? {
-            if task.status != Status::Killed {
+        for worker in self.store.list_workers()? {
+            if worker.status != Status::Killed {
                 continue;
             }
             let lost = self
                 .store
-                .recent_events(task.id, 1)?
+                .recent_events(worker.id, 1)?
                 .first()
                 .is_some_and(|event| event.kind == "pane-gone");
             if lost {
-                results.push((task.handle.clone(), self.resume(&task.handle)));
+                results.push((worker.handle.clone(), self.resume(&worker.handle)));
             }
         }
         Ok(results)
     }
 
-    fn require_pane(&self, task: &Task) -> Result<PaneRef> {
-        self.pane(task)?.ok_or_else(|| {
+    fn require_pane(&self, worker: &Worker) -> Result<PaneRef> {
+        self.pane(worker)?.ok_or_else(|| {
             Error::Invalid(format!(
-                "task `{}` has no open pane (try `synto resume {}`)",
-                task.handle, task.handle
+                "worker `{}` has no open pane (try `synto resume {}`)",
+                worker.handle, worker.handle
             ))
         })
     }
 
-    pub fn capture(&self, task: &Task, lines: usize) -> Result<String> {
-        let pane = self.require_pane(task)?;
+    pub fn capture(&self, worker: &Worker, lines: usize) -> Result<String> {
+        let pane = self.require_pane(worker)?;
         Ok(self.mux.capture(&pane.pane, lines)?)
     }
 
-    /// Opens `dir` (one of `task`'s directories) in the configured editor: a
+    /// Opens `dir` (one of `worker`'s directories) in the configured editor: a
     /// terminal editor in a new window named `edit/<handle>`, a GUI editor in
     /// the background.
-    pub fn open_editor(&self, task: &Task, dir: &Path) -> Result<Opened> {
+    pub fn open_editor(&self, worker: &Worker, dir: &Path) -> Result<Opened> {
         let (editor, terminal) = self.config.editor.resolve();
         let command = format!("{editor} {}", quote(&path_string(dir)));
         if terminal {
@@ -506,7 +534,7 @@ impl<M: Mux> Synto<M> {
                 .into_iter()
                 .collect();
             let pane = self.mux.spawn(&SpawnSpec {
-                name: &format!("edit/{}", task.handle),
+                name: &format!("edit/{}", worker.handle),
                 dir,
                 command: &command,
                 env: &env,
@@ -528,136 +556,317 @@ impl<M: Mux> Synto<M> {
         Ok(Opened::Background)
     }
 
-    /// Records PRs for a task; `true` if any was new.
-    pub fn record_prs(&self, task_id: i64, prs: &[PrRef]) -> Result<bool> {
+    /// Records PRs for a worker; `true` if any was new.
+    pub fn record_prs(&self, worker_id: i64, prs: &[PrRef]) -> Result<bool> {
         let mut added = false;
         for pr in prs {
-            added |= self.store.add_pr(task_id, &pr.url, &pr.repo, pr.number)?;
+            added |= self.store.add_pr(worker_id, &pr.url, &pr.repo, pr.number)?;
         }
         Ok(added)
     }
 
-    /// Records the PR at `url` for task `key` (`synto pr add`).
-    pub fn add_pr(&self, key: &str, url: &str) -> Result<(Task, PrRef)> {
-        let task = self.task(key)?;
+    /// Records the PR at `url` for worker `key` (`synto pr add`).
+    pub fn add_pr(&self, key: &str, url: &str) -> Result<(Worker, PrRef)> {
+        let worker = self.worker(key)?;
         let pr = PrRef::parse(url).ok_or_else(|| {
             Error::Invalid(format!(
                 "`{url}` is not a pull request URL (https://host/owner/repo/pull/N)"
             ))
         })?;
-        self.record_prs(task.id, std::slice::from_ref(&pr))?;
-        Ok((task, pr))
+        self.record_prs(worker.id, std::slice::from_ref(&pr))?;
+        Ok((worker, pr))
     }
 
     pub fn send(&self, key: &str, text: &str) -> Result<()> {
-        let task = self.task(key)?;
-        let pane = self.require_pane(&task)?;
+        let worker = self.worker(key)?;
+        let pane = self.require_pane(&worker)?;
         self.mux.send_text(&pane, text)?;
-        self.store.record_event(task.id, "user", "message", None)?;
+        self.store
+            .record_event(worker.id, "user", "message", None)?;
         Ok(())
     }
 
-    /// Kills the task's pane. The task, its directory and worktree stay.
+    /// Kills the worker's pane. The worker, its directory and worktree stay.
     pub fn stop(&self, key: &str) -> Result<()> {
-        let task = self.task(key)?;
-        if let Some(pane) = self.pane(&task)? {
+        let worker = self.worker(key)?;
+        if let Some(pane) = self.pane(&worker)? {
             self.mux.kill(&pane)?;
         }
-        if task.status.is_live() {
+        if worker.status.is_live() {
             self.store
-                .set_status(task.id, Status::Killed, task.exit_code)?;
+                .set_status(worker.id, Status::Killed, worker.exit_code)?;
         }
-        self.store.record_event(task.id, "user", "stop", None)?;
+        self.store.record_event(worker.id, "user", "stop", None)?;
         Ok(())
     }
 
-    /// Restarts the agent's conversation in a fresh pane. A task that is
+    /// Restarts the agent's conversation in a fresh pane. A worker that is
     /// still running is returned unchanged.
-    pub fn resume(&self, key: &str) -> Result<Task> {
-        let task = self.task(key)?;
-        let pane = self.pane(&task)?;
-        if task.status.is_live() && pane.is_some() {
-            return Ok(task);
+    pub fn resume(&self, key: &str) -> Result<Worker> {
+        let worker = self.worker(key)?;
+        let pane = self.pane(&worker)?;
+        if worker.status.is_live() && pane.is_some() {
+            return Ok(worker);
         }
         if let Some(pane) = pane {
             // The agent exited and only synto's fallback shell is left.
             self.mux.kill(&pane)?;
         }
-        let agent = self.config.agent(&task.agent)?.clone();
-        let task_dir = PathBuf::from(&task.task_dir);
-        let outputs = outputs_dir(&task_dir);
-        let settings = task_dir.join(CLAUDE_SETTINGS_FILE);
+        let agent = self.config.agent(&worker.agent)?.clone();
+        let worker_dir = PathBuf::from(&worker.worker_dir);
+        let outputs = outputs_dir(&worker_dir);
+        let settings = worker_dir.join(CLAUDE_SETTINGS_FILE);
         if agent.kind == AgentKind::Claude {
-            // Rewrite in case the synto binary moved since the task started.
+            // Rewrite in case the synto binary moved since the worker started.
             self.write_claude_settings(
-                task.id,
-                &task_dir,
-                Path::new(&task.dir),
-                task.repo.is_some(),
+                worker.id,
+                &worker_dir,
+                Path::new(&worker.dir),
+                worker.repo.is_some(),
             )?;
         }
         let ctx = LaunchContext {
-            task_id: &task.handle,
-            task_dir: &task_dir,
+            worker_id: &worker.handle,
+            worker_dir: &worker_dir,
             outputs_dir: &outputs,
             prompt_file: None,
             system_prompt_file: None,
             settings_file: (agent.kind == AgentKind::Claude).then_some(settings.as_path()),
-            session_id: task.session_id.as_deref(),
+            session_id: worker.session_id.as_deref(),
             synto_exe: &self.exe,
         };
         self.launch(
-            &task,
+            &worker,
             &agent,
-            Path::new(&task.dir),
+            Path::new(&worker.dir),
             &ctx,
             LaunchMode::Resume,
         )?;
-        self.store.record_event(task.id, "user", "resume", None)?;
-        Ok(self.store.require_task(task.id)?)
+        self.store.record_event(worker.id, "user", "resume", None)?;
+        Ok(self.store.require_worker(worker.id)?)
     }
 
-    /// Deletes the task: pane, worktree, synto's task directory and its row.
-    pub fn remove(&self, key: &str, opts: RemoveOptions) -> Result<()> {
-        let task = self.task(key)?;
-        let pane = self.pane(&task)?;
-        if task.status.is_live() && pane.is_some() && !opts.force {
+    /// Continues a Claude worker in a fresh conversation primed with its notes,
+    /// for when the old one has grown heavy. Unless `opts.now`, a live worker
+    /// first finishes its turn, then is asked to update its notes, and is
+    /// restarted once that turn ends. Blocks until done (up to
+    /// 30 minutes per wait); the dashboard and auto-refresh run it in
+    /// the background with [`spawn_refresh`].
+    pub fn refresh(&self, key: &str, opts: RefreshOptions) -> Result<Worker> {
+        let worker = self.worker(key)?;
+        let agent = self.config.agent(&worker.agent)?.clone();
+        if agent.kind != AgentKind::Claude {
             return Err(Error::Invalid(format!(
-                "task `{}` is {}; stop it first or pass --force",
-                task.handle, task.status
+                "`{}` runs `{}`; only Claude workers can be refreshed",
+                worker.handle, worker.agent
+            )));
+        }
+        if !self
+            .store
+            .claim_refresh(worker.id, now_millis() - REFRESH_STALE_MS)?
+        {
+            return Err(Error::Invalid(format!(
+                "`{}` is already being refreshed",
+                worker.handle
+            )));
+        }
+        let result = self.refresh_claimed(&worker, &agent, opts);
+        let _ = self.store.end_refresh(worker.id);
+        if let Err(err) = &result {
+            let payload = serde_json::json!({ "error": err.to_string() }).to_string();
+            let _ = self
+                .store
+                .record_event(worker.id, "synto", "refresh-failed", Some(&payload));
+        }
+        // Re-read: the row `refresh_claimed` returned still had the mark.
+        result.and_then(|_| Ok(self.store.require_worker(worker.id)?))
+    }
+
+    fn refresh_claimed(
+        &self,
+        worker: &Worker,
+        agent: &AgentConfig,
+        opts: RefreshOptions,
+    ) -> Result<Worker> {
+        let live = worker.status.is_live() && self.pane(worker)?.is_some();
+        if live && !opts.now {
+            self.wait_for(worker, "finish its turn", |w| w.status == Status::Idle)?;
+            let notes = notes_file(Path::new(&worker.worker_dir));
+            let sent_at = now_millis();
+            self.send(&worker.handle, &checkpoint_message(&notes))?;
+            self.store
+                .record_event(worker.id, "synto", "checkpoint", None)?;
+            self.wait_for(worker, "update its notes", |w| {
+                self.turn_ended_since(w.id, sent_at)
+            })?;
+        }
+        self.restart_fresh(worker, agent)
+    }
+
+    /// Polls (reconciling, so the transcript fallback applies) until `done`
+    /// holds for the worker. Fails if the worker stops or [`TURN_TIMEOUT`]
+    /// passes.
+    fn wait_for(&self, worker: &Worker, what: &str, done: impl Fn(&Worker) -> bool) -> Result<()> {
+        let deadline = Instant::now() + TURN_TIMEOUT;
+        loop {
+            self.reconcile()?;
+            let current = self.store.require_worker(worker.id)?;
+            if !current.status.is_live() {
+                return Err(Error::Invalid(format!(
+                    "`{}` stopped ({}) while waiting for it to {what}",
+                    worker.handle, current.status
+                )));
+            }
+            if done(&current) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::Invalid(format!(
+                    "timed out waiting for `{}` to {what}",
+                    worker.handle
+                )));
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+
+    /// Whether a turn of the worker ended after `since` (Unix ms): its Stop
+    /// hook fired, or, without hooks, its transcript went idle.
+    fn turn_ended_since(&self, worker_id: i64, since: i64) -> bool {
+        self.store
+            .recent_events(worker_id, 20)
+            .unwrap_or_default()
+            .iter()
+            .any(|event| {
+                event.ts > since
+                    && matches!(
+                        (event.source.as_str(), event.kind.as_str()),
+                        ("hook", "stop") | ("transcript", "idle")
+                    )
+            })
+    }
+
+    /// Kills the worker's pane and starts a new conversation (a new session
+    /// id) whose first prompt points at the notes and the old transcript.
+    fn restart_fresh(&self, worker: &Worker, agent: &AgentConfig) -> Result<Worker> {
+        if let Some(pane) = self.pane(worker)? {
+            self.mux.kill(&pane)?;
+        }
+        let worker_dir = PathBuf::from(&worker.worker_dir);
+        let outputs = outputs_dir(&worker_dir);
+        let notes = notes_file(&worker_dir);
+        let previous = self.transcript(worker);
+        let original = worker_dir.join(PROMPT_FILE);
+        let prompt_file = write_file(
+            &worker_dir.join(REFRESH_PROMPT_FILE),
+            &refresh_prompt(
+                &worker.handle,
+                &notes,
+                original.exists().then_some(original.as_path()),
+                previous.as_deref(),
+            ),
+        )?;
+        let system_prompt_file = write_file(
+            &worker_dir.join(SYSTEM_PROMPT_FILE),
+            &system_prompt(&worker.handle, &outputs, &notes),
+        )?;
+        let settings = self.write_claude_settings(
+            worker.id,
+            &worker_dir,
+            Path::new(&worker.dir),
+            worker.repo.is_some(),
+        )?;
+        let session_id = agent.session_id.then(|| uuid::Uuid::new_v4().to_string());
+        let payload = serde_json::json!({
+            "session_id": worker.session_id,
+            "transcript": previous.as_deref().map(path_string),
+        })
+        .to_string();
+        self.store.start_session(worker.id, session_id.as_deref())?;
+        self.store
+            .record_event(worker.id, "synto", "refreshed", Some(&payload))?;
+        let ctx = LaunchContext {
+            worker_id: &worker.handle,
+            worker_dir: &worker_dir,
+            outputs_dir: &outputs,
+            prompt_file: Some(&prompt_file),
+            system_prompt_file: Some(&system_prompt_file),
+            settings_file: Some(&settings),
+            session_id: session_id.as_deref(),
+            synto_exe: &self.exe,
+        };
+        self.launch(
+            worker,
+            agent,
+            Path::new(&worker.dir),
+            &ctx,
+            LaunchMode::Start,
+        )?;
+        Ok(self.store.require_worker(worker.id)?)
+    }
+
+    /// Transcripts of the conversations the worker was refreshed from, oldest
+    /// first.
+    pub fn earlier_transcripts(&self, worker_id: i64) -> Result<Vec<PathBuf>> {
+        Ok(self
+            .store
+            .events_of_kind(worker_id, "refreshed")?
+            .iter()
+            .filter_map(|event| {
+                let payload: serde_json::Value =
+                    serde_json::from_str(event.payload.as_deref()?).ok()?;
+                payload["transcript"].as_str().map(PathBuf::from)
+            })
+            .collect())
+    }
+
+    /// Starts `synto refresh` for the worker in the background (see
+    /// [`spawn_refresh`]).
+    pub fn spawn_refresh(&self, worker: &Worker) -> Result<()> {
+        spawn_refresh(&self.exe, self.home.root(), worker.id)
+    }
+
+    /// Deletes the worker: pane, worktree, synto's worker directory and its row.
+    pub fn remove(&self, key: &str, opts: RemoveOptions) -> Result<()> {
+        let worker = self.worker(key)?;
+        let pane = self.pane(&worker)?;
+        if worker.status.is_live() && pane.is_some() && !opts.force {
+            return Err(Error::Invalid(format!(
+                "worker `{}` is {}; stop it first or pass --force",
+                worker.handle, worker.status
             )));
         }
         if let Some(pane) = pane {
             self.mux.kill(&pane)?;
         }
-        if let Some(repo) = &task.repo {
-            let dir = Path::new(&task.dir);
+        if let Some(repo) = &worker.repo {
+            let dir = Path::new(&worker.dir);
             if dir.exists() {
                 worktree::remove(Path::new(repo), dir, opts.force)?;
             }
-            if let (true, Some(branch)) = (opts.delete_branch, &task.branch) {
+            if let (true, Some(branch)) = (opts.delete_branch, &worker.branch) {
                 worktree::delete_branch(Path::new(repo), branch, opts.force)?;
             }
         }
-        let task_dir = Path::new(&task.task_dir);
-        if task_dir.starts_with(self.home.root()) && task_dir.exists() {
-            std::fs::remove_dir_all(task_dir)
-                .context(|| format!("remove {}", task_dir.display()))?;
+        let worker_dir = Path::new(&worker.worker_dir);
+        if worker_dir.starts_with(self.home.root()) && worker_dir.exists() {
+            std::fs::remove_dir_all(worker_dir)
+                .context(|| format!("remove {}", worker_dir.display()))?;
         }
-        self.store.delete_task(task.id)?;
+        self.store.delete_worker(worker.id)?;
         Ok(())
     }
 
-    /// Changes in the task's worktree since it was created.
+    /// Changes in the worker's worktree since it was created.
     pub fn diff(&self, key: &str) -> Result<String> {
-        let task = self.task(key)?;
-        let Some(base) = &task.base_ref else {
+        let worker = self.worker(key)?;
+        let Some(base) = &worker.base_ref else {
             return Err(Error::Invalid(format!(
-                "task `{}` has no worktree",
-                task.handle
+                "worker `{}` has no worktree",
+                worker.handle
             )));
         };
-        worktree::diff(Path::new(&task.dir), base)
+        worktree::diff(Path::new(&worker.dir), base)
     }
 
     fn live_panes(&self) -> Result<LivePanes> {
@@ -680,22 +889,22 @@ struct LivePanes {
 }
 
 impl LivePanes {
-    /// The task's pane, unless it is gone or the id belongs to a pane of a
+    /// The worker's pane, unless it is gone or the id belongs to a pane of a
     /// newer server (ids restart at `%0` with every server).
-    fn get(&self, task: &Task) -> Option<&PaneInfo> {
-        if let (Some(theirs), Some(ours)) = (&task.tmux_server, &self.server)
+    fn get(&self, worker: &Worker) -> Option<&PaneInfo> {
+        if let (Some(theirs), Some(ours)) = (&worker.tmux_server, &self.server)
             && theirs != ours
         {
             return None;
         }
-        self.panes.get(task.tmux_pane.as_deref()?)
+        self.panes.get(worker.tmux_pane.as_deref()?)
     }
 }
 
-/// Files and worktrees created so far by `new_task`, undone if it fails.
+/// Files and worktrees created so far by `new_worker`, undone if it fails.
 #[derive(Default)]
 struct Created {
-    task_dir: Option<PathBuf>,
+    worker_dir: Option<PathBuf>,
     worktree: Option<(PathBuf, PathBuf, String)>,
 }
 
@@ -705,26 +914,117 @@ impl Created {
             let _ = worktree::remove(repo, path, true);
             let _ = worktree::delete_branch(repo, branch, true);
         }
-        if let Some(task_dir) = &self.task_dir {
-            let _ = std::fs::remove_dir_all(task_dir);
+        if let Some(worker_dir) = &self.worker_dir {
+            let _ = std::fs::remove_dir_all(worker_dir);
         }
     }
 }
 
-fn system_prompt(handle: &str, outputs: &Path) -> String {
+/// Runs `synto refresh <id>` in the background, detached from the caller so
+/// it outlives it: the dashboard may quit, and a hook runs inside the very
+/// pane the refresh kills. `nohup` shields it from that pane's hangup.
+pub fn spawn_refresh(exe: &Path, home: &Path, worker_id: i64) -> Result<()> {
+    let command = format!(
+        "nohup {} refresh {worker_id} >/dev/null 2>&1 &",
+        quote(&path_string(exe))
+    );
+    let status = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&command)
+        .env("SYNTO_HOME", home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context(|| format!("run `{command}`"))?;
+    if !status.success() {
+        return Err(Error::Invalid(format!("`{command}` failed ({status})")));
+    }
+    Ok(())
+}
+
+/// Whether a Stop hook should start an automatic refresh: auto-refresh is on,
+/// the context passed `auto_tokens`, no refresh is running (the checkpoint
+/// turn's own Stop must not start another), and none failed recently.
+pub fn auto_refresh_due(
+    config: &crate::config::RefreshConfig,
+    worker: &Worker,
+    context: u64,
+    last_failure: Option<i64>,
+) -> bool {
+    let now = now_millis();
+    config.auto
+        && context >= config.auto_tokens
+        && worker
+            .refreshing_since
+            .is_none_or(|since| since < now - REFRESH_STALE_MS)
+        && last_failure.is_none_or(|at| at < now - AUTO_RETRY_MS)
+}
+
+/// Typed into the worker before a refresh restarts it.
+fn checkpoint_message(notes: &Path) -> String {
     format!(
-        "You are running as synto task `{handle}`; a human supervises many such tasks from the \
+        "[synto] Checkpoint before a refresh: you will continue in a fresh conversation that \
+         starts from your notes, without this one. Update {} now so a fresh you can pick up \
+         seamlessly: findings (with sources), decisions and why (including rejected options), \
+         current state, open questions and next steps. Then reply \"notes updated\" and stop.",
+        notes.display()
+    )
+}
+
+/// First prompt of a refreshed worker's new conversation.
+fn refresh_prompt(
+    handle: &str,
+    notes: &Path,
+    original: Option<&Path>,
+    previous: Option<&Path>,
+) -> String {
+    let mut text = format!(
+        "You are synto worker `{handle}`, continuing in a fresh conversation: the previous one \
+         was refreshed because it had grown long.\n\n\
+         - Read your notes first: {}. They hold what you established so far. If the file is \
+         missing or thin, rebuild them from the previous conversation.\n",
+        notes.display()
+    );
+    if let Some(original) = original {
+        text.push_str(&format!(
+            "- The human's original request is in {}.\n",
+            original.display()
+        ));
+    }
+    if let Some(previous) = previous {
+        text.push_str(&format!(
+            "- The previous conversation is at {} (JSON lines). Search it for details the \
+             notes lack rather than reading it whole.\n",
+            previous.display()
+        ));
+    }
+    text.push_str(
+        "\nThen tell the human in a few lines where things stand and what is next, and wait for \
+         their instructions.",
+    );
+    text
+}
+
+fn system_prompt(handle: &str, outputs: &Path, notes: &Path) -> String {
+    format!(
+        "You are running as synto worker `{handle}`; a human supervises many such workers from the \
          synto dashboard.\n\
          - Write deliverables (reports, designs, reviews) to {outputs} (also in $SYNTO_OUTPUTS).\n\
+         - Keep running notes in {notes} (also in $SYNTO_NOTES): what you established (with \
+         sources), decisions and why (including what you rejected), open questions and next \
+         steps. Update them at milestones. When this conversation grows long, the human may \
+         refresh you: you continue in a fresh conversation that starts from these notes.\n\
          - To delegate work to a separate agent the human can watch, run \
-         `synto new '<task description>'`; it prints the new task's handle. Add \
+         `synto new '<what it should do>'`; it prints the new worker's handle. Add \
          `--repo <path>` for a git worktree, `--agent <name>` to pick the agent. \
          `synto wait <handle>` blocks until it stops, `synto path <handle> --outputs` prints \
-         its outputs directory and `synto ls` lists tasks. Prefer this over invoking other \
+         its outputs directory and `synto ls` lists workers. Prefer this over invoking other \
          agent CLIs directly.\n\
          - PRs you open with `gh pr create` are recorded for the human automatically; for a PR \
          opened any other way, run `synto pr add <url>`.\n",
-        outputs = outputs.display()
+        outputs = outputs.display(),
+        notes = notes.display()
     )
 }
 
@@ -734,7 +1034,7 @@ const SLUG_WORDS: usize = 4;
 const SLUG_LEN: usize = 32;
 
 /// Handle prefix from free text: `"Survey HNSW-on-LSM designs"` ->
-/// `survey-hnsw-on-lsm`. Falls back to `task`.
+/// `survey-hnsw-on-lsm`. Falls back to `worker`.
 pub fn slugify(text: &str) -> String {
     let mut slug = String::new();
     let words = text
@@ -752,7 +1052,7 @@ pub fn slugify(text: &str) -> String {
         slug.truncate(SLUG_LEN);
     }
     if slug.is_empty() {
-        "task".to_owned()
+        "worker".to_owned()
     } else {
         slug
     }
@@ -934,9 +1234,208 @@ mod tests {
         fixture_with(FakeMux::default(), "")
     }
 
+    /// Like [`fixture`], with the database in a file so another thread (a
+    /// stand-in for the worker's hooks) can write to it.
+    fn fixture_on_disk() -> Fixture {
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = Home::at(home_dir.path());
+        let synto = Synto::with_parts(
+            home.clone(),
+            Config::parse(DEFAULT_CONFIG).unwrap(),
+            Store::open(&home.db()).unwrap(),
+            FakeMux::default(),
+            PathBuf::from("/opt/synto"),
+        );
+        Fixture {
+            _home: home_dir,
+            synto,
+        }
+    }
+
+    /// A Claude worker with an earlier transcript, idle between turns.
+    fn idle_claude_worker(synto: &Synto<FakeMux>) -> Worker {
+        let worker = synto.new_worker(req("r", "claude")).unwrap();
+        synto
+            .store
+            .set_session(worker.id, None, Some("/t/old.jsonl"))
+            .unwrap();
+        synto
+            .store
+            .set_status(worker.id, Status::Idle, None)
+            .unwrap();
+        synto.store.require_worker(worker.id).unwrap()
+    }
+
+    #[test]
+    fn refresh_now_restarts_in_a_fresh_session() {
+        let f = fixture();
+        let before = idle_claude_worker(&f.synto);
+        let after = f.synto.refresh("r", RefreshOptions { now: true }).unwrap();
+
+        assert_ne!(after.session_id, before.session_id);
+        assert_eq!(
+            after.transcript_path, None,
+            "the new session reports its own"
+        );
+        assert_eq!(after.refreshing_since, None, "the mark is cleared");
+        assert_eq!(after.status, Status::Starting);
+        assert!(
+            f.synto.mux.sent.borrow().is_empty(),
+            "--now skips the checkpoint"
+        );
+
+        let panes = f.synto.mux.panes.borrow();
+        assert_eq!(
+            panes.iter().map(|p| p.pane.as_str()).collect::<Vec<_>>(),
+            ["%1"],
+            "old pane killed, new one running"
+        );
+        let spawned = f.synto.mux.spawned.borrow();
+        let (_, _, command, env) = &spawned[1];
+        let new_session = after.session_id.as_deref().unwrap();
+        assert!(
+            command.contains(&format!("--session-id {new_session}")),
+            "{command}"
+        );
+        assert!(command.contains(REFRESH_PROMPT_FILE), "{command}");
+        let worker_dir = Path::new(&after.worker_dir);
+        let notes = notes_file(worker_dir);
+        assert!(env.contains(&("SYNTO_NOTES".to_owned(), path_string(&notes))));
+
+        let prompt = std::fs::read_to_string(worker_dir.join(REFRESH_PROMPT_FILE)).unwrap();
+        assert!(prompt.contains(&notes.display().to_string()), "{prompt}");
+        assert!(prompt.contains("/t/old.jsonl"), "{prompt}");
+        assert!(prompt.contains(PROMPT_FILE), "{prompt}");
+        let system = std::fs::read_to_string(worker_dir.join(SYSTEM_PROMPT_FILE)).unwrap();
+        assert!(system.contains(&notes.display().to_string()), "{system}");
+
+        assert_eq!(
+            f.synto.earlier_transcripts(after.id).unwrap(),
+            [PathBuf::from("/t/old.jsonl")]
+        );
+    }
+
+    #[test]
+    fn refresh_checkpoints_notes_before_restarting() {
+        let f = fixture_on_disk();
+        let worker = idle_claude_worker(&f.synto);
+        let db = f.synto.home.db();
+        // The worker's Stop hook, once synto has asked for the checkpoint.
+        let hook = std::thread::spawn(move || {
+            let store = Store::open(&db).unwrap();
+            while store
+                .events_of_kind(worker.id, "checkpoint")
+                .unwrap()
+                .is_empty()
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            store.record_event(worker.id, "hook", "stop", None).unwrap();
+        });
+
+        let after = f.synto.refresh("r", RefreshOptions::default()).unwrap();
+        hook.join().unwrap();
+
+        let sent = f.synto.mux.sent.borrow();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "%0", "checkpoint goes to the old pane");
+        assert!(sent[0].1.contains("notes.md"), "{}", sent[0].1);
+        assert_ne!(after.session_id, worker.session_id);
+        assert_eq!(f.synto.mux.spawned.borrow().len(), 2);
+    }
+
+    #[test]
+    fn refresh_gives_up_when_the_worker_stops() {
+        let f = fixture_on_disk();
+        let worker = idle_claude_worker(&f.synto);
+        f.synto
+            .store
+            .set_status(worker.id, Status::Running, None)
+            .unwrap();
+        let db = f.synto.home.db();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let store = Store::open(&db).unwrap();
+            store
+                .set_status(worker.id, Status::Exited, Some(0))
+                .unwrap();
+        });
+
+        let err = f.synto.refresh("r", RefreshOptions::default()).unwrap_err();
+        stopper.join().unwrap();
+        assert!(err.to_string().contains("stopped"), "{err}");
+        let after = f.synto.store.require_worker(worker.id).unwrap();
+        assert_eq!(
+            after.refreshing_since, None,
+            "the mark is cleared on failure"
+        );
+        assert_eq!(after.session_id, worker.session_id, "nothing restarted");
+        assert_eq!(
+            f.synto
+                .store
+                .events_of_kind(worker.id, "refresh-failed")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn refresh_needs_claude_and_no_refresh_in_progress() {
+        let f = fixture();
+        f.synto.new_worker(req("sh", "shell")).unwrap();
+        let err = f
+            .synto
+            .refresh("sh", RefreshOptions::default())
+            .unwrap_err();
+        assert!(err.to_string().contains("only Claude"), "{err}");
+
+        let worker = idle_claude_worker(&f.synto);
+        assert!(f.synto.store.claim_refresh(worker.id, 0).unwrap());
+        let err = f.synto.refresh("r", RefreshOptions::default()).unwrap_err();
+        assert!(err.to_string().contains("already being refreshed"), "{err}");
+        assert!(
+            f.synto
+                .store
+                .require_worker(worker.id)
+                .unwrap()
+                .refreshing_since
+                .is_some(),
+            "another refresher's mark is left alone"
+        );
+    }
+
+    #[test]
+    fn auto_refresh_is_opt_in_and_never_doubles_up() {
+        let f = fixture();
+        let worker = idle_claude_worker(&f.synto);
+        let mut config = crate::config::RefreshConfig::default();
+        let big = config.auto_tokens;
+        assert!(
+            !auto_refresh_due(&config, &worker, big, None),
+            "off by default"
+        );
+        config.auto = true;
+        assert!(auto_refresh_due(&config, &worker, big, None));
+        assert!(!auto_refresh_due(&config, &worker, big - 1, None));
+        let refreshing = Worker {
+            refreshing_since: Some(now_millis()),
+            ..worker.clone()
+        };
+        assert!(!auto_refresh_due(&config, &refreshing, big, None));
+        assert!(!auto_refresh_due(&config, &worker, big, Some(now_millis())));
+        assert!(auto_refresh_due(
+            &config,
+            &worker,
+            big,
+            Some(now_millis() - AUTO_RETRY_MS - 1)
+        ));
+    }
+
     /// A request with an explicit handle, so tests can refer to it.
-    fn req(handle: &str, agent: &str) -> NewTaskRequest {
-        NewTaskRequest {
+    fn req(handle: &str, agent: &str) -> NewWorkerRequest {
+        NewWorkerRequest {
             handle: Some(handle.to_owned()),
             agent: Some(agent.to_owned()),
             prompt: Some("do the thing".to_owned()),
@@ -945,75 +1444,78 @@ mod tests {
     }
 
     #[test]
-    fn new_claude_task_in_scratch_dir() {
+    fn new_claude_worker_in_scratch_dir() {
         let f = fixture();
-        let task = f.synto.new_task(req("research/a", "claude")).unwrap();
-        assert_eq!(task.status, Status::Starting);
-        assert_eq!(task.tmux_pane.as_deref(), Some("%0"));
-        assert!(task.session_id.is_some());
-        assert!(task.dir.ends_with("tasks/research-a/work"));
+        let worker = f.synto.new_worker(req("research/a", "claude")).unwrap();
+        assert_eq!(worker.status, Status::Starting);
+        assert_eq!(worker.tmux_pane.as_deref(), Some("%0"));
+        assert!(worker.session_id.is_some());
+        assert!(worker.dir.ends_with("workers/research-a/work"));
 
-        let task_dir = Path::new(&task.task_dir);
-        assert!(task_dir.join("outputs").is_dir());
+        let worker_dir = Path::new(&worker.worker_dir);
+        assert!(worker_dir.join("outputs").is_dir());
         assert_eq!(
-            std::fs::read_to_string(task_dir.join(PROMPT_FILE)).unwrap(),
+            std::fs::read_to_string(worker_dir.join(PROMPT_FILE)).unwrap(),
             "do the thing"
         );
-        let settings = std::fs::read_to_string(task_dir.join(CLAUDE_SETTINGS_FILE)).unwrap();
+        let settings = std::fs::read_to_string(worker_dir.join(CLAUDE_SETTINGS_FILE)).unwrap();
         assert!(settings.contains("/opt/synto hook stop"));
 
         let spawned = f.synto.mux.spawned.borrow();
         let (name, dir, command, env) = &spawned[0];
         assert_eq!(name, "research/a");
-        assert_eq!(dir, Path::new(&task.dir));
+        assert_eq!(dir, Path::new(&worker.dir));
         assert!(command.starts_with("claude --settings "), "{command}");
         assert!(command.contains("--session-id"));
-        assert!(env.contains(&(TASK_ENV.to_owned(), task.id.to_string())));
+        assert!(env.contains(&(WORKER_ENV.to_owned(), worker.id.to_string())));
     }
 
     #[test]
     fn handle_and_title_come_from_the_prompt() {
         let f = fixture();
-        let task = f
+        let worker = f
             .synto
-            .new_task(NewTaskRequest {
+            .new_worker(NewWorkerRequest {
                 prompt: Some("\n  Survey HNSW-on-LSM designs for RDB\nmore detail".to_owned()),
                 agent: Some("shell".to_owned()),
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(task.handle, "survey-hnsw-on-lsm-1");
-        assert_eq!(task.name(), "Survey HNSW-on-LSM designs for RDB");
-        assert!(task.dir.ends_with("tasks/survey-hnsw-on-lsm-1/work"));
+        assert_eq!(worker.handle, "survey-hnsw-on-lsm-1");
+        assert_eq!(worker.name(), "Survey HNSW-on-LSM designs for RDB");
+        assert!(worker.dir.ends_with("workers/survey-hnsw-on-lsm-1/work"));
 
         let bare = f
             .synto
-            .new_task(NewTaskRequest {
+            .new_worker(NewWorkerRequest {
                 agent: Some("shell".to_owned()),
                 ..Default::default()
             })
             .unwrap();
         assert_eq!(
             (bare.handle.as_str(), bare.title.as_deref()),
-            ("task-2", None)
+            ("worker-2", None)
         );
 
         // Lookup by id or handle; rename changes only the title.
-        assert_eq!(f.synto.task("2").unwrap().id, bare.id);
-        let renamed = f.synto.rename("task-2", Some("  Index research ")).unwrap();
+        assert_eq!(f.synto.worker("2").unwrap().id, bare.id);
+        let renamed = f
+            .synto
+            .rename("worker-2", Some("  Index research "))
+            .unwrap();
         assert_eq!(
             (renamed.name(), renamed.handle.as_str()),
-            ("Index research", "task-2")
+            ("Index research", "worker-2")
         );
-        assert_eq!(f.synto.rename("2", Some("")).unwrap().name(), "task-2");
+        assert_eq!(f.synto.rename("2", Some("")).unwrap().name(), "worker-2");
     }
 
     #[test]
     fn slugs_and_titles() {
         assert_eq!(slugify("Survey HNSW-on-LSM designs"), "survey-hnsw-on-lsm");
         assert_eq!(slugify("  ¿Qué? fix  bug!! "), "qu-fix-bug");
-        assert_eq!(slugify("!!!"), "task");
-        assert_eq!(slugify(""), "task");
+        assert_eq!(slugify("!!!"), "worker");
+        assert_eq!(slugify(""), "worker");
         let long = slugify("supercalifragilisticexpialidocious-and-more words");
         assert!(long.len() <= SLUG_LEN, "{long}");
         assert_eq!(
@@ -1028,10 +1530,10 @@ mod tests {
     #[test]
     fn generic_agents_start_running() {
         let f = fixture();
-        let task = f.synto.new_task(req("s", "shell")).unwrap();
-        assert_eq!(task.status, Status::Running);
+        let worker = f.synto.new_worker(req("s", "shell")).unwrap();
+        assert_eq!(worker.status, Status::Running);
         assert!(
-            !Path::new(&task.task_dir)
+            !Path::new(&worker.worker_dir)
                 .join(CLAUDE_SETTINGS_FILE)
                 .exists()
         );
@@ -1042,13 +1544,13 @@ mod tests {
         let f = fixture();
         for handle in ["", "/a", "a/", "a b", "a/../b", "-a", "123"] {
             assert!(
-                f.synto.new_task(req(handle, "shell")).is_err(),
+                f.synto.new_worker(req(handle, "shell")).is_err(),
                 "{handle:?}"
             );
         }
-        f.synto.new_task(req("a", "shell")).unwrap();
-        assert!(f.synto.new_task(req("a", "shell")).is_err());
-        assert!(f.synto.new_task(req("b", "nope")).is_err());
+        f.synto.new_worker(req("a", "shell")).unwrap();
+        assert!(f.synto.new_worker(req("a", "shell")).is_err());
+        assert!(f.synto.new_worker(req("b", "nope")).is_err());
     }
 
     #[test]
@@ -1060,50 +1562,50 @@ mod tests {
             },
             "",
         );
-        assert!(f.synto.new_task(req("a", "claude")).is_err());
+        assert!(f.synto.new_worker(req("a", "claude")).is_err());
         assert!(f.synto.store.get_by_handle("a").unwrap().is_none());
-        assert!(!f.synto.home.task_dir("a").exists());
+        assert!(!f.synto.home.worker_dir("a").exists());
     }
 
     #[test]
     fn limits_depth_children_and_running() {
         let f = fixture();
-        f.synto.new_task(req("root", "shell")).unwrap();
-        let child = |id: &str, parent: &str| NewTaskRequest {
+        f.synto.new_worker(req("root", "shell")).unwrap();
+        let child = |id: &str, parent: &str| NewWorkerRequest {
             parent: Some(parent.to_owned()),
             ..req(id, "shell")
         };
-        f.synto.new_task(child("c1", "root")).unwrap();
-        f.synto.new_task(child("g1", "c1")).unwrap();
-        let err = f.synto.new_task(child("gg1", "g1")).unwrap_err();
+        f.synto.new_worker(child("c1", "root")).unwrap();
+        f.synto.new_worker(child("g1", "c1")).unwrap();
+        let err = f.synto.new_worker(child("gg1", "g1")).unwrap_err();
         assert!(err.to_string().contains("max_depth"), "{err}");
 
         let f = fixture();
-        f.synto.new_task(req("p", "shell")).unwrap();
+        f.synto.new_worker(req("p", "shell")).unwrap();
         for i in 0..8 {
-            f.synto.new_task(child(&format!("k{i}"), "p")).unwrap();
+            f.synto.new_worker(child(&format!("k{i}"), "p")).unwrap();
         }
-        let err = f.synto.new_task(child("k8", "p")).unwrap_err();
+        let err = f.synto.new_worker(child("k8", "p")).unwrap_err();
         assert!(err.to_string().contains("max_children"), "{err}");
     }
 
     #[test]
-    fn max_running_counts_live_tasks() {
+    fn max_running_counts_live_workers() {
         let f = fixture();
         let mut synto = f.synto;
         synto.config.limits.max_running = 1;
-        synto.new_task(req("a", "shell")).unwrap();
-        assert!(synto.new_task(req("b", "shell")).is_err());
+        synto.new_worker(req("a", "shell")).unwrap();
+        assert!(synto.new_worker(req("b", "shell")).is_err());
         synto.stop("a").unwrap();
-        synto.new_task(req("b", "shell")).unwrap();
+        synto.new_worker(req("b", "shell")).unwrap();
     }
 
     #[test]
     fn reconcile_marks_missing_and_dead_panes() {
         let f = fixture();
-        f.synto.new_task(req("gone", "shell")).unwrap();
-        f.synto.new_task(req("dead", "shell")).unwrap();
-        f.synto.new_task(req("ok", "shell")).unwrap();
+        f.synto.new_worker(req("gone", "shell")).unwrap();
+        f.synto.new_worker(req("dead", "shell")).unwrap();
+        f.synto.new_worker(req("ok", "shell")).unwrap();
         {
             let mut panes = f.synto.mux.panes.borrow_mut();
             panes.retain(|p| p.pane != "%0");
@@ -1111,7 +1613,7 @@ mod tests {
         }
         let statuses: Vec<_> = f
             .synto
-            .tasks()
+            .workers()
             .unwrap()
             .into_iter()
             .map(|t| (t.handle, t.status))
@@ -1129,21 +1631,21 @@ mod tests {
     #[test]
     fn stop_resume_send() {
         let f = fixture();
-        let task = f.synto.new_task(req("a", "claude")).unwrap();
+        let worker = f.synto.new_worker(req("a", "claude")).unwrap();
         f.synto.send("a", "hello").unwrap();
         assert_eq!(
             f.synto.mux.sent.borrow()[0],
             ("%0".to_owned(), "hello".to_owned())
         );
 
-        // Resuming a live task is a no-op.
+        // Resuming a live worker is a no-op.
         assert_eq!(
             f.synto.resume("a").unwrap().tmux_pane.as_deref(),
             Some("%0")
         );
 
         f.synto.stop("a").unwrap();
-        assert_eq!(f.synto.task("a").unwrap().status, Status::Killed);
+        assert_eq!(f.synto.worker("a").unwrap().status, Status::Killed);
         assert!(f.synto.send("a", "hello").is_err());
 
         let resumed = f.synto.resume("a").unwrap();
@@ -1151,14 +1653,14 @@ mod tests {
         assert_eq!(resumed.tmux_pane.as_deref(), Some("%1"));
         let spawned = f.synto.mux.spawned.borrow();
         let command = &spawned[1].2;
-        let resume_flag = format!("--resume {}", task.session_id.unwrap());
+        let resume_flag = format!("--resume {}", worker.session_id.unwrap());
         assert!(command.contains(&resume_flag), "{command}");
     }
 
     #[test]
     fn remove_requires_force_while_running() {
         let f = fixture();
-        let task = f.synto.new_task(req("a", "shell")).unwrap();
+        let worker = f.synto.new_worker(req("a", "shell")).unwrap();
         assert!(f.synto.remove("a", RemoveOptions::default()).is_err());
         f.synto
             .remove(
@@ -1170,25 +1672,25 @@ mod tests {
             )
             .unwrap();
         assert!(f.synto.store.get_by_handle("a").unwrap().is_none());
-        assert!(!Path::new(&task.task_dir).exists());
+        assert!(!Path::new(&worker.worker_dir).exists());
         assert!(f.synto.mux.panes.borrow().is_empty());
     }
 
     #[test]
-    fn worktree_task_lifecycle() {
+    fn worktree_worker_lifecycle() {
         let repo = temp_repo();
         let f = fixture();
-        let task = f
+        let worker = f
             .synto
-            .new_task(NewTaskRequest {
+            .new_worker(NewWorkerRequest {
                 repo: Some(repo.path().to_path_buf()),
                 ..req("feat/x", "shell")
             })
             .unwrap();
-        assert_eq!(task.branch.as_deref(), Some("synto/feat/x"));
+        assert_eq!(worker.branch.as_deref(), Some("synto/feat/x"));
         let repo_name = repo.path().file_name().unwrap().to_string_lossy();
-        assert_eq!(task.project.as_deref(), Some(repo_name.as_ref()));
-        let dir = Path::new(&task.dir);
+        assert_eq!(worker.project.as_deref(), Some(repo_name.as_ref()));
+        let dir = Path::new(&worker.dir);
         assert!(dir.join("a.txt").exists());
 
         std::fs::write(dir.join("a.txt"), "changed\n").unwrap();
@@ -1216,19 +1718,19 @@ mod tests {
     fn claude_worktree_gets_local_hooks_outside_git() {
         let repo = temp_repo();
         let f = fixture();
-        let task = f
+        let worker = f
             .synto
-            .new_task(NewTaskRequest {
+            .new_worker(NewWorkerRequest {
                 repo: Some(repo.path().to_path_buf()),
                 ..req("c", "claude")
             })
             .unwrap();
-        let dir = Path::new(&task.dir);
+        let dir = Path::new(&worker.dir);
         let local = std::fs::read_to_string(dir.join(CLAUDE_LOCAL_SETTINGS_FILE)).unwrap();
-        assert!(local.contains(&format!("/opt/synto hook stop --task {}", task.id)));
+        assert!(local.contains(&format!("/opt/synto hook stop --worker {}", worker.id)));
         assert!(claude::is_synto_settings(&local));
         // Excluded, so the worktree stays clean and removes without --force.
-        let diff = worktree::diff(dir, task.base_ref.as_deref().unwrap()).unwrap();
+        let diff = worktree::diff(dir, worker.base_ref.as_deref().unwrap()).unwrap();
         assert!(diff.starts_with("No changes"), "{diff}");
 
         // Resume rewrites it, and does not list the exclude pattern twice.
@@ -1260,17 +1762,17 @@ mod tests {
             );
         }
         let f = fixture();
-        let task = f
+        let worker = f
             .synto
-            .new_task(NewTaskRequest {
+            .new_worker(NewWorkerRequest {
                 repo: Some(repo.path().to_path_buf()),
                 ..req("c", "claude")
             })
             .unwrap();
-        let local = Path::new(&task.dir).join(CLAUDE_LOCAL_SETTINGS_FILE);
+        let local = Path::new(&worker.dir).join(CLAUDE_LOCAL_SETTINGS_FILE);
         assert_eq!(std::fs::read_to_string(local).unwrap(), theirs);
         assert!(
-            Path::new(&task.task_dir)
+            Path::new(&worker.worker_dir)
                 .join(CLAUDE_SETTINGS_FILE)
                 .exists()
         );
@@ -1283,17 +1785,20 @@ mod tests {
             command: Some("nvim -O".to_owned()),
             terminal: Some(true),
         };
-        let task = f.synto.new_task(req("e", "shell")).unwrap();
-        let opened = f.synto.open_editor(&task, Path::new("/repo dir")).unwrap();
+        let worker = f.synto.new_worker(req("e", "shell")).unwrap();
+        let opened = f
+            .synto
+            .open_editor(&worker, Path::new("/repo dir"))
+            .unwrap();
         assert!(matches!(opened, Opened::Window(_)));
         let spawned = f.synto.mux.spawned.borrow();
         let (name, dir, command, _) = spawned.last().unwrap();
         assert_eq!(name, "edit/e");
         assert_eq!(dir, Path::new("/repo dir"));
         assert_eq!(command, "nvim -O '/repo dir'");
-        // Not a task: the editor's window never changes task state.
+        // Not a worker: the editor's window never changes worker state.
         drop(spawned);
-        assert_eq!(f.synto.task("e").unwrap().tmux_pane, task.tmux_pane);
+        assert_eq!(f.synto.worker("e").unwrap().tmux_pane, worker.tmux_pane);
     }
 
     #[test]
@@ -1305,10 +1810,10 @@ mod tests {
             command: Some(format!("sh -c 'pwd > {}' --", marker.display())),
             terminal: Some(false),
         };
-        let task = f.synto.new_task(req("g", "shell")).unwrap();
+        let worker = f.synto.new_worker(req("g", "shell")).unwrap();
         let spawned_before = f.synto.mux.spawned.borrow().len();
         assert_eq!(
-            f.synto.open_editor(&task, dir.path()).unwrap(),
+            f.synto.open_editor(&worker, dir.path()).unwrap(),
             Opened::Background
         );
         assert_eq!(f.synto.mux.spawned.borrow().len(), spawned_before);
@@ -1326,11 +1831,11 @@ mod tests {
         let mut f = fixture();
         let claude_dir = tempfile::tempdir().unwrap();
         f.synto.claude_dir = Some(claude_dir.path().to_path_buf());
-        let task = f.synto.new_task(req("t", "claude")).unwrap();
-        assert_eq!(task.status, Status::Starting);
+        let worker = f.synto.new_worker(req("t", "claude")).unwrap();
+        assert_eq!(worker.status, Status::Starting);
         let project = claude_dir.path().join("projects/-some-dir");
         std::fs::create_dir_all(&project).unwrap();
-        let transcript = project.join(format!("{}.jsonl", task.session_id.unwrap()));
+        let transcript = project.join(format!("{}.jsonl", worker.session_id.unwrap()));
         let write = |stop_reason: &str| {
             let line = serde_json::json!({
                 "type": "assistant",
@@ -1338,7 +1843,7 @@ mod tests {
             });
             std::fs::write(&transcript, format!("{line}\n")).unwrap();
         };
-        let status = || f.synto.task("t").unwrap().status;
+        let status = || f.synto.worker("t").unwrap().status;
 
         // No transcript yet: unchanged.
         f.synto.reconcile().unwrap();
@@ -1351,7 +1856,7 @@ mod tests {
         assert_eq!(status(), Status::Idle);
 
         // Once a hook reports the transcript, hooks own the status.
-        let id = f.synto.task("t").unwrap().id;
+        let id = f.synto.worker("t").unwrap().id;
         f.synto
             .store
             .set_session(id, None, Some(&transcript.to_string_lossy()))
@@ -1364,12 +1869,12 @@ mod tests {
     #[test]
     fn restarted_server_loses_panes_and_resume_lost_restores_them() {
         let f = fixture();
-        let old = f.synto.new_task(req("old", "shell")).unwrap();
-        let stopped = f.synto.new_task(req("stopped", "shell")).unwrap();
+        let old = f.synto.new_worker(req("old", "shell")).unwrap();
+        let stopped = f.synto.new_worker(req("stopped", "shell")).unwrap();
         f.synto.stop("stopped").unwrap();
         assert_eq!(old.tmux_server.as_deref(), Some("server-0"));
 
-        // Reboot: a new server whose first pane reuses the old task's id.
+        // Reboot: a new server whose first pane reuses the old worker's id.
         f.synto.mux.server.set(1);
         {
             let mut panes = f.synto.mux.panes.borrow_mut();
@@ -1382,54 +1887,43 @@ mod tests {
             });
         }
         f.synto.reconcile().unwrap();
-        assert_eq!(f.synto.task("old").unwrap().status, Status::Killed);
+        assert_eq!(f.synto.worker("old").unwrap().status, Status::Killed);
         assert!(
             f.synto
-                .pane(&f.synto.task("old").unwrap())
+                .pane(&f.synto.worker("old").unwrap())
                 .unwrap()
                 .is_none()
         );
 
         let resumed = f.synto.resume_lost().unwrap();
         let handles: Vec<_> = resumed.iter().map(|(handle, _)| handle.as_str()).collect();
-        assert_eq!(handles, ["old"], "a task stopped by the user stays stopped");
-        let task = resumed[0].1.as_ref().unwrap();
-        assert_eq!(task.status, Status::Running);
-        assert_eq!(task.tmux_server.as_deref(), Some("server-1"));
-        assert_eq!(f.synto.task("stopped").unwrap().status, Status::Killed);
+        assert_eq!(
+            handles,
+            ["old"],
+            "a worker stopped by the user stays stopped"
+        );
+        let worker = resumed[0].1.as_ref().unwrap();
+        assert_eq!(worker.status, Status::Running);
+        assert_eq!(worker.tmux_server.as_deref(), Some("server-1"));
+        assert_eq!(f.synto.worker("stopped").unwrap().status, Status::Killed);
         assert!(f.synto.resume_lost().unwrap().is_empty());
         assert_eq!(stopped.handle, "stopped");
     }
 
     #[test]
-    fn tasks_without_a_recorded_server_adopt_the_current_one() {
+    fn prs_are_recorded_per_worker() {
         let f = fixture();
-        let task = f.synto.new_task(req("legacy", "shell")).unwrap();
-        let (window, pane) = (task.tmux_window.unwrap(), task.tmux_pane.unwrap());
-        f.synto
-            .store
-            .set_tmux(task.id, &window, &pane, None)
-            .unwrap();
-        f.synto.reconcile().unwrap();
-        let task = f.synto.task("legacy").unwrap();
-        assert_eq!(task.tmux_server.as_deref(), Some("server-0"));
-        assert_eq!(task.status, Status::Running);
-    }
-
-    #[test]
-    fn prs_are_recorded_per_task() {
-        let f = fixture();
-        let task = f.synto.new_task(req("p", "shell")).unwrap();
+        let worker = f.synto.new_worker(req("p", "shell")).unwrap();
         let (_, pr) = f
             .synto
             .add_pr("p", "https://github.example.com/o/r/pull/5/files")
             .unwrap();
         assert_eq!(pr.url, "https://github.example.com/o/r/pull/5");
         assert!(
-            !f.synto.record_prs(task.id, &[pr]).unwrap(),
+            !f.synto.record_prs(worker.id, &[pr]).unwrap(),
             "already known"
         );
-        assert_eq!(f.synto.store.prs(task.id).unwrap().len(), 1);
+        assert_eq!(f.synto.store.prs(worker.id).unwrap().len(), 1);
         assert!(
             f.synto
                 .add_pr("p", "https://github.example.com/o/r/issues/5")

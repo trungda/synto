@@ -1,8 +1,8 @@
 //! Status events reported by agents (`synto hook <event>`).
 //!
-//! Hooks run inside the agent's process tree with `SYNTO_TASK` set, receive the
+//! Hooks run inside the agent's process tree with `SYNTO_WORKER` set, receive the
 //! agent's hook JSON on stdin, and must be fast and silent: they append to the
-//! event log and update the task's status.
+//! event log and update the worker's status.
 
 use std::str::FromStr;
 
@@ -67,7 +67,7 @@ impl FromStr for HookEvent {
     }
 }
 
-/// The status a task moves to on `event`, or `None` to leave it unchanged.
+/// The status a worker moves to on `event`, or `None` to leave it unchanged.
 pub fn next_status(event: HookEvent, payload: &Value, current: Status) -> Option<Status> {
     match event {
         HookEvent::SessionStart => {
@@ -87,35 +87,35 @@ pub fn next_status(event: HookEvent, payload: &Value, current: Status) -> Option
     }
 }
 
-/// Applies one hook event to the task `task_key` (its id, as passed in
-/// `SYNTO_TASK`, or its handle). `raw_payload` is the hook's stdin.
+/// Applies one hook event to the worker `worker_key` (its id, as passed in
+/// `SYNTO_WORKER`, or its handle). `raw_payload` is the hook's stdin.
 pub fn apply(
     store: &Store,
-    task_key: &str,
+    worker_key: &str,
     event: HookEvent,
     raw_payload: &str,
     exit_code: Option<i64>,
 ) -> Result<()> {
     let payload: Value = serde_json::from_str(raw_payload).unwrap_or(Value::Null);
-    let task = store.find(task_key)?;
+    let worker = store.find(worker_key)?;
 
     let session_id = payload["session_id"].as_str();
     let transcript = payload["transcript_path"].as_str();
     if session_id.is_some() || transcript.is_some() {
-        store.set_session(task.id, session_id, transcript)?;
+        store.set_session(worker.id, session_id, transcript)?;
     }
 
-    let next = next_status(event, &payload, task.status);
-    let changed = next.is_some_and(|next| next != task.status);
+    let next = next_status(event, &payload, worker.status);
+    let changed = next.is_some_and(|next| next != worker.status);
     if let Some(next) = next
         && (changed || event == HookEvent::Exit)
     {
-        store.set_status(task.id, next, exit_code.or(task.exit_code))?;
+        store.set_status(worker.id, next, exit_code.or(worker.exit_code))?;
     }
     // Tool calls fire constantly; only log them when they change the status.
     if event != HookEvent::Tool || changed {
         let kept = summarize(&payload, exit_code);
-        store.record_event(task.id, "hook", event.as_str(), kept.as_deref())?;
+        store.record_event(worker.id, "hook", event.as_str(), kept.as_deref())?;
     }
     Ok(())
 }
@@ -138,14 +138,14 @@ fn summarize(payload: &Value, exit_code: Option<i64>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use synto_store::{HandleSpec, NewTask};
+    use synto_store::{HandleSpec, NewWorker};
 
     use super::*;
 
-    fn store_with_task() -> Store {
+    fn store_with_worker() -> Store {
         let store = Store::open_in_memory().unwrap();
         store
-            .insert_task(&NewTask {
+            .insert_worker(&NewWorker {
                 handle: HandleSpec::Exact("t".to_owned()),
                 agent: "claude".to_owned(),
                 ..Default::default()
@@ -176,7 +176,7 @@ mod tests {
     }
 
     #[test]
-    fn session_start_only_moves_starting_or_dead_tasks() {
+    fn session_start_only_moves_starting_or_dead_workers() {
         let s = |current| next_status(HookEvent::SessionStart, &Value::Null, current);
         assert_eq!(s(Status::Starting), Some(Status::Idle));
         assert_eq!(s(Status::Exited), Some(Status::Idle));
@@ -185,13 +185,13 @@ mod tests {
 
     #[test]
     fn lifecycle_through_hooks() {
-        let store = store_with_task();
+        let store = store_with_worker();
         let start = json!({"session_id": "sid", "transcript_path": "/p/sid.jsonl"}).to_string();
         apply(&store, "1", HookEvent::SessionStart, &start, None).unwrap();
         assert_eq!(status(&store), Status::Idle);
-        let task = store.find("t").unwrap();
-        assert_eq!(task.session_id.as_deref(), Some("sid"));
-        assert_eq!(task.transcript_path.as_deref(), Some("/p/sid.jsonl"));
+        let worker = store.find("t").unwrap();
+        assert_eq!(worker.session_id.as_deref(), Some("sid"));
+        assert_eq!(worker.transcript_path.as_deref(), Some("/p/sid.jsonl"));
 
         apply(&store, "t", HookEvent::Prompt, "{}", None).unwrap();
         assert_eq!(status(&store), Status::Running);
@@ -208,8 +208,8 @@ mod tests {
         apply(&store, "t", HookEvent::Stop, "", None).unwrap();
         assert_eq!(status(&store), Status::Idle);
         apply(&store, "t", HookEvent::Exit, "", Some(3)).unwrap();
-        let task = store.find("t").unwrap();
-        assert_eq!((task.status, task.exit_code), (Status::Exited, Some(3)));
+        let worker = store.find("t").unwrap();
+        assert_eq!((worker.status, worker.exit_code), (Status::Exited, Some(3)));
 
         let kinds: Vec<_> = store
             .recent_events(1, 50)

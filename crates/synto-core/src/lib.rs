@@ -1,4 +1,4 @@
-//! synto's task model: configuration, agent adapters, git worktrees and the
+//! synto's worker model: configuration, agent adapters, git worktrees and the
 //! operations (create, stop, resume, remove, reconcile) the CLI and TUI share.
 
 pub mod agent;
@@ -13,4 +13,4 @@ pub mod shell;
 pub mod worktree;
 
 pub use error::{Error, Result};
-pub use ops::{NewTaskRequest, Synto};
+pub use ops::{NewWorkerRequest, Synto};
