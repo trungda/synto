@@ -2,6 +2,7 @@
 //! the same operations as the CLI.
 
 mod input;
+mod loader;
 mod prs;
 mod ui;
 
@@ -17,21 +18,22 @@ use ratatui::crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
 };
 use ratatui::crossterm::execute;
-use synto_core::claude::{self, Activity, SessionStats, Subagent, TranscriptReader, Usage};
+use synto_core::claude::{Activity, SessionStats, Subagent, Usage};
 use synto_core::config::AgentKind;
 use synto_core::ops::{DASHBOARD_WINDOW, Opened, RemoveOptions, dashboard_command};
-use synto_core::{NewWorkerRequest, Synto, worktree};
+use synto_core::{NewWorkerRequest, Synto};
 use synto_mux::{Mux, PaneRef};
 use synto_store::{Event as WorkerEvent, Pr, Worker};
 
 use self::input::Input;
-use self::prs::{Job, PrWatcher};
+use self::loader::{DetailData, Loader, Update};
+use crate::trace::Trace;
 use crate::view::tree;
 
-const REFRESH: Duration = Duration::from_secs(1);
-/// How often the detail pane re-checks the repositories an agent worked in.
-const REPOS_REFRESH: Duration = Duration::from_secs(5);
-const SCREEN_LINES: usize = 2000;
+/// Longest the UI waits for input before applying the loader's updates.
+const POLL: Duration = Duration::from_millis(30);
+/// Redraw at least this often, so ages stay current.
+const REDRAW: Duration = Duration::from_secs(1);
 /// Lines one wheel notch scrolls the screen pane.
 const WHEEL_LINES: usize = 3;
 
@@ -71,30 +73,42 @@ pub fn run(synto: &Synto) -> anyhow::Result<()> {
 }
 
 fn event_loop(synto: &Synto, terminal: &mut DefaultTerminal) -> anyhow::Result<()> {
-    let mut app = App::new(synto);
-    app.refresh();
+    let mut startup = Trace::new(synto.home.root());
+    startup.begin();
+    let mut app = App::new(synto)?;
+    startup.mark("open");
+    terminal.draw(|frame| ui::draw(frame, &mut app))?;
+    startup.mark("first-frame");
+    startup.end("startup");
+    app.needs_draw = false;
+    let mut drawn = Some(Instant::now());
     loop {
-        terminal.draw(|frame| ui::draw(frame, &mut app))?;
-        if event::poll(Duration::from_millis(200))? {
+        // Ages ("3s ago") tick even when nothing else changes.
+        if app.needs_draw || drawn.is_none_or(|at| at.elapsed() >= REDRAW) {
+            app.trace.begin();
+            terminal.draw(|frame| ui::draw(frame, &mut app))?;
+            app.trace.mark("draw");
+            app.trace.end("draw");
+            app.needs_draw = false;
+            drawn = Some(Instant::now());
+        }
+        if event::poll(POLL)? {
             // Handle everything already queued before drawing again, so fast
             // typing and pastes never wait on a redraw per key.
             loop {
                 if handle_event(synto, terminal, &mut app, event::read()?)? {
                     return Ok(());
                 }
+                app.needs_draw = true;
                 if !event::poll(Duration::ZERO)? {
                     break;
                 }
             }
-            if app.dirty {
-                app.refresh();
-            }
         }
-        // Refreshing runs tmux and git and reads transcripts on this thread;
-        // skip it while the user is typing so keys never wait on it.
-        if app.last_refresh.elapsed() >= REFRESH && !app.typing() {
-            app.refresh();
+        while let Some(update) = app.loader.try_recv() {
+            app.apply(update);
         }
+        app.sync_selection();
     }
 }
 
@@ -194,6 +208,9 @@ pub struct Repo {
 #[derive(Default)]
 pub struct Detail {
     pub id: i64,
+    /// The loader has sent this worker's detail (until then the screen is
+    /// unknown rather than missing).
+    pub loaded: bool,
     pub screen: Option<String>,
     pub screen_changed: Option<Instant>,
     /// Lines scrolled up from the bottom of the screen pane; 0 follows the
@@ -207,7 +224,6 @@ pub struct Detail {
     pub activity: Activity,
     pub subagents: Vec<Subagent>,
     pub repos: Vec<Repo>,
-    repos_at: Option<Instant>,
     pub events: Vec<WorkerEvent>,
 }
 
@@ -224,23 +240,18 @@ pub struct App<'a> {
     /// Token usage and working directories per worker id, from Claude
     /// transcripts.
     pub stats: HashMap<i64, SessionStats>,
-    transcripts: TranscriptReader,
-    /// Git repository containing each directory an agent worked in (`None`:
-    /// not in a repository).
-    repo_roots: HashMap<PathBuf, Option<PathBuf>>,
     /// Recorded pull requests per worker id.
     pub prs: HashMap<i64, Vec<Pr>>,
-    pr_watcher: PrWatcher,
-    /// Transcripts found by session id, for workers whose hooks never reported
-    /// one. Keyed by session, since a refresh gives the worker a new one.
-    found_transcripts: HashMap<String, PathBuf>,
-    last_refresh: Instant,
-    dirty: bool,
+    loader: Loader,
+    /// The selection the loader was last told about.
+    told_selection: Option<Option<i64>>,
+    needs_draw: bool,
+    trace: Trace,
 }
 
 impl<'a> App<'a> {
-    fn new(synto: &'a Synto) -> Self {
-        App {
+    fn new(synto: &'a Synto) -> anyhow::Result<Self> {
+        let mut app = App {
             synto,
             workers: Vec::new(),
             rows: Vec::new(),
@@ -250,19 +261,17 @@ impl<'a> App<'a> {
             mode: Mode::Normal,
             message: None,
             stats: HashMap::new(),
-            transcripts: TranscriptReader::default(),
-            repo_roots: HashMap::new(),
             prs: HashMap::new(),
-            pr_watcher: PrWatcher::start(),
-            found_transcripts: HashMap::new(),
-            last_refresh: Instant::now(),
-            dirty: false,
-        }
-    }
-
-    /// Whether a text box (new worker, message, rename) has the keyboard.
-    fn typing(&self) -> bool {
-        matches!(self.mode, Mode::New(_) | Mode::Send(_) | Mode::Rename(_))
+            loader: Loader::start(synto.reopen()?),
+            told_selection: None,
+            needs_draw: true,
+            trace: Trace::new(synto.home.root()),
+        };
+        // The stored rows are enough for the first frame; the loader fills in
+        // the rest (pane checks, transcripts, screens) right after.
+        app.reload();
+        app.sync_selection();
+        Ok(app)
     }
 
     pub fn selected_worker(&self) -> Option<&Worker> {
@@ -277,16 +286,38 @@ impl<'a> App<'a> {
         self.message = Some((text.into(), true));
     }
 
-    fn refresh(&mut self) {
-        self.last_refresh = Instant::now();
-        self.dirty = false;
-        let selected_id = self.selected_worker().map(|t| t.id);
-        match self.synto.workers() {
-            Ok(workers) => self.workers = workers,
+    /// After the user acted: re-reads the workers from the database right
+    /// away (cheap), and has the loader re-check everything else.
+    fn reload(&mut self) {
+        match self.synto.store.list_workers() {
+            Ok(workers) => self.set_workers(workers),
             Err(err) => self.error(format!("refresh: {err}")),
         }
-        self.refresh_stats();
-        self.refresh_prs();
+        self.loader.refresh();
+    }
+
+    fn apply(&mut self, update: Update) {
+        self.needs_draw = true;
+        match update {
+            Update::Workers(workers) => self.set_workers(workers),
+            Update::Stats(stats) => self.stats = stats,
+            Update::Prs(prs) => self.prs = prs,
+            Update::Detail(data) => self.set_detail(*data),
+            Update::Error(text) => self.error(text),
+        }
+    }
+
+    /// Replaces the worker list, keeping the same worker selected.
+    fn set_workers(&mut self, workers: Vec<Worker>) {
+        let selected_id = self.selected_worker().map(|t| t.id);
+        self.workers = workers;
+        self.rebuild_rows();
+        if let Some(id) = selected_id {
+            self.select_id(id);
+        }
+    }
+
+    fn rebuild_rows(&mut self) {
         let index: HashMap<i64, usize> = self
             .workers
             .iter()
@@ -298,126 +329,58 @@ impl<'a> App<'a> {
             .filter(|(_, t)| !self.hide_finished || t.status.is_live())
             .map(|(depth, t)| (depth, index[&t.id]))
             .collect();
-        if let Some(id) = selected_id
-            && let Some(pos) = self
-                .rows
-                .iter()
-                .position(|(_, i)| self.workers[*i].id == id)
+        self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+    }
+
+    fn select_id(&mut self, id: i64) {
+        if let Some(pos) = self
+            .rows
+            .iter()
+            .position(|(_, i)| self.workers[*i].id == id)
         {
             self.selected = pos;
         }
-        self.selected = self.selected.min(self.rows.len().saturating_sub(1));
-        self.refresh_detail();
     }
 
-    /// The worker's Claude transcript: as reported by its hooks, else looked up
-    /// by session id.
-    fn transcript(&mut self, worker: &Worker) -> Option<PathBuf> {
-        if let Some(path) = &worker.transcript_path {
-            return Some(PathBuf::from(path));
-        }
-        let session = worker.session_id.as_ref()?;
-        if let Some(path) = self.found_transcripts.get(session) {
-            return Some(path.clone());
-        }
-        let path = self.synto.transcript(worker)?;
-        self.found_transcripts.insert(session.clone(), path.clone());
-        Some(path)
-    }
-
-    fn refresh_stats(&mut self) {
-        let workers = self.workers.clone();
-        self.stats = workers
-            .iter()
-            .filter_map(|worker| {
-                // Conversations the worker was refreshed from still count
-                // towards its usage, PRs and repos.
-                let earlier = self
-                    .synto
-                    .earlier_transcripts(worker.id)
-                    .unwrap_or_default();
-                let current = self.transcript(worker);
-                if current.is_none() && earlier.is_empty() {
-                    return None;
-                }
-                let mut stats = current
-                    .map(|transcript| self.transcripts.session(&transcript))
-                    .unwrap_or_default();
-                for transcript in earlier.iter().rev() {
-                    let before = self.transcripts.session(transcript);
-                    stats.absorb_earlier(&before);
-                }
-                Some((worker.id, stats))
-            })
-            .collect();
-    }
-
-    /// Records PRs found in transcripts, applies finished background lookups,
-    /// reloads the PR list and starts the next lookup when due.
-    fn refresh_prs(&mut self) {
-        let mut urgent = false;
-        for (worker_id, stats) in &self.stats {
-            match self.synto.record_prs(*worker_id, &stats.prs) {
-                Ok(added) => urgent |= added,
-                Err(err) => {
-                    self.message = Some((format!("prs: {err}"), true));
-                    return;
-                }
-            }
-        }
-        if let Some(found) = self.pr_watcher.poll() {
-            for found in found {
-                let _ = self
-                    .synto
-                    .record_prs(found.worker_id, std::slice::from_ref(&found.pr));
-                if let Some(state) = &found.state {
-                    let _ = self.synto.store.set_pr_state(
-                        &found.pr.url,
-                        Some(&state.title),
-                        Some(&state.state),
-                        state.checks.as_deref(),
-                    );
-                }
-            }
-        }
-        self.prs.clear();
-        for pr in self.synto.store.all_prs().unwrap_or_default() {
-            self.prs.entry(pr.worker_id).or_default().push(pr);
-        }
-        if !self.pr_watcher.due(urgent) {
+    /// Tells the loader when the selection changed, and clears the previous
+    /// worker's detail.
+    fn sync_selection(&mut self) {
+        let id = self.selected_worker().map(|t| t.id);
+        if self.told_selection == Some(id) {
             return;
         }
-        let batch = self
-            .workers
-            .iter()
-            .filter_map(|worker| {
-                let pushes = self
-                    .stats
-                    .get(&worker.id)
-                    .map(|stats| stats.pushes.clone())
-                    .unwrap_or_default();
-                let known: Vec<_> = self
-                    .prs
-                    .get(&worker.id)
-                    .into_iter()
-                    .flatten()
-                    .map(|pr| {
-                        let pr_ref = synto_core::pr::PrRef {
-                            url: pr.url.clone(),
-                            repo: pr.repo.clone(),
-                            number: pr.number,
-                        };
-                        (pr_ref, pr.state.as_deref() != Some("MERGED"))
-                    })
-                    .collect();
-                (!pushes.is_empty() || !known.is_empty()).then_some(Job {
-                    worker_id: worker.id,
-                    pushes,
-                    known,
-                })
-            })
-            .collect();
-        self.pr_watcher.submit(batch);
+        self.told_selection = Some(id);
+        self.loader.select(id);
+        if self.detail.id != id.unwrap_or_default() {
+            self.detail = Detail {
+                id: id.unwrap_or_default(),
+                ..Default::default()
+            };
+            self.needs_draw = true;
+        }
+    }
+
+    fn set_detail(&mut self, data: DetailData) {
+        if self.selected_worker().map(|t| t.id) != Some(data.id) {
+            // For a worker no longer selected.
+            return;
+        }
+        if self.detail.id != data.id {
+            self.detail = Detail {
+                id: data.id,
+                ..Default::default()
+            };
+        }
+        let detail = &mut self.detail;
+        detail.loaded = true;
+        if data.screen != detail.screen {
+            detail.screen_changed = Some(Instant::now());
+            detail.screen = data.screen;
+        }
+        detail.activity = data.activity;
+        detail.subagents = data.subagents;
+        detail.repos = data.repos;
+        detail.events = data.events;
     }
 
     /// Usage summed over every worker, finished ones included.
@@ -429,38 +392,6 @@ impl<'a> App<'a> {
         total
     }
 
-    /// Git repositories the worker's agent worked in, most recent first, with
-    /// their checked-out branch. Directories outside any repository (e.g.
-    /// Claude's memory dir) are skipped.
-    fn repos(&mut self, worker: &Worker) -> Vec<Repo> {
-        let dirs = self
-            .stats
-            .get(&worker.id)
-            .map(|stats| stats.dirs.clone())
-            .unwrap_or_default();
-        let own = Path::new(&worker.dir);
-        let mut repos: Vec<Repo> = Vec::new();
-        for dir in dirs.iter().rev() {
-            let root = self
-                .repo_roots
-                .entry(dir.clone())
-                .or_insert_with(|| worktree::repo_root(dir).ok())
-                .clone();
-            let Some(root) = root else {
-                continue;
-            };
-            if repos.iter().any(|repo| repo.root == root) {
-                continue;
-            }
-            repos.push(Repo {
-                branch: worktree::current_branch(&root).ok().flatten(),
-                own: root == own,
-                root,
-            });
-        }
-        repos
-    }
-
     /// Where `o` opens the editor: the repository the agent worked in most
     /// recently, else the worker's own directory.
     fn editor_dir(&self, worker: &Worker) -> PathBuf {
@@ -469,48 +400,6 @@ impl<'a> App<'a> {
             .first()
             .map(|repo| repo.root.clone())
             .unwrap_or_else(|| PathBuf::from(&worker.dir))
-    }
-
-    fn refresh_detail(&mut self) {
-        let Some(worker) = self.selected_worker().cloned() else {
-            self.detail = Detail::default();
-            return;
-        };
-        if self.detail.id != worker.id {
-            self.detail = Detail {
-                id: worker.id,
-                ..Default::default()
-            };
-        }
-        // `refresh` just reconciled, so a live worker's pane is known to exist;
-        // capturing it directly saves listing tmux's panes again.
-        let screen = worker
-            .tmux_pane
-            .as_deref()
-            .filter(|_| worker.status.is_live())
-            .and_then(|pane| self.synto.mux.capture(pane, SCREEN_LINES).ok());
-        if screen != self.detail.screen {
-            self.detail.screen_changed = Some(Instant::now());
-            self.detail.screen = screen;
-        }
-        let transcript = self.transcript(&worker);
-        let transcript = transcript.as_deref();
-        self.detail.activity = transcript.map(claude::read_activity).unwrap_or_default();
-        self.detail.subagents = transcript.map(claude::subagents).unwrap_or_default();
-        // A few git calls per repository: on selection, then every few seconds.
-        if self
-            .detail
-            .repos_at
-            .is_none_or(|at| at.elapsed() >= REPOS_REFRESH)
-        {
-            self.detail.repos = self.repos(&worker);
-            self.detail.repos_at = Some(Instant::now());
-        }
-        self.detail.events = self
-            .synto
-            .store
-            .recent_events(worker.id, 8)
-            .unwrap_or_default();
     }
 
     fn on_mouse(&mut self, mouse: MouseEvent) {
@@ -612,19 +501,15 @@ impl<'a> App<'a> {
             KeyCode::Char('q') => return Action::Quit,
             KeyCode::Char('j') | KeyCode::Down => {
                 self.selected = (self.selected + 1).min(self.rows.len().saturating_sub(1));
-                self.refresh_detail();
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 self.selected = self.selected.saturating_sub(1);
-                self.refresh_detail();
             }
             KeyCode::Char('g') | KeyCode::Home => {
                 self.selected = 0;
-                self.refresh_detail();
             }
             KeyCode::Char('G') | KeyCode::End => {
                 self.selected = self.rows.len().saturating_sub(1);
-                self.refresh_detail();
             }
             KeyCode::PageUp => self.scroll_screen(self.screen_page() as isize),
             KeyCode::PageDown => self.scroll_screen(-(self.screen_page() as isize)),
@@ -653,12 +538,12 @@ impl<'a> App<'a> {
                     }
                     Err(err) => self.error(format!("resume: {err}")),
                 }
-                self.dirty = true;
+                self.reload();
             }
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Char('a') => {
                 self.hide_finished = !self.hide_finished;
-                self.dirty = true;
+                self.rebuild_rows();
             }
             KeyCode::Char('n') => {
                 let mut fields: [Input; 3] = Default::default();
@@ -729,7 +614,7 @@ impl<'a> App<'a> {
                         Err(err) => self.error(format!("refresh: {err}")),
                     }
                 }
-                self.dirty = true;
+                self.reload();
             }
             KeyCode::Char('r') => {
                 match self.synto.resume(&worker.handle) {
@@ -739,7 +624,7 @@ impl<'a> App<'a> {
                     Ok(_) => self.info(format!("resumed `{}`", worker.name())),
                     Err(err) => self.error(format!("resume: {err}")),
                 }
-                self.dirty = true;
+                self.reload();
             }
             KeyCode::Char('d') => match self.synto.diff(&worker.handle) {
                 Ok(text) => {
@@ -770,7 +655,7 @@ impl<'a> App<'a> {
                     Ok(()) => self.info(format!("sent to `{}`", worker.name())),
                     Err(err) => self.error(format!("send: {err}")),
                 }
-                self.dirty = true;
+                self.reload();
             }
             _ => {
                 input.edit(key);
@@ -790,7 +675,7 @@ impl<'a> App<'a> {
                     Ok(worker) => self.info(format!("renamed to `{}`", worker.name())),
                     Err(err) => self.error(format!("rename: {err}")),
                 }
-                self.dirty = true;
+                self.reload();
             }
             _ => {
                 input.edit(key);
@@ -832,15 +717,8 @@ impl<'a> App<'a> {
             ..Default::default()
         })?;
         self.info(format!("started `{}` in {}", worker.name(), worker.dir));
-        self.refresh();
-        if let Some(pos) = self
-            .rows
-            .iter()
-            .position(|(_, i)| self.workers[*i].id == worker.id)
-        {
-            self.selected = pos;
-            self.refresh_detail();
-        }
+        self.reload();
+        self.select_id(worker.id);
         Ok(())
     }
 
@@ -873,7 +751,7 @@ impl<'a> App<'a> {
             Ok(text) => self.info(text),
             Err(err) => self.error(err.to_string()),
         }
-        self.dirty = true;
+        self.reload();
     }
 }
 

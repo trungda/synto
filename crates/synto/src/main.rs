@@ -6,6 +6,7 @@
 
 mod cli;
 mod hook;
+mod trace;
 mod tui;
 mod view;
 

@@ -58,6 +58,9 @@ pub struct PaneInfo {
     pub dead: bool,
     /// Foreground command currently running in the pane.
     pub current_command: String,
+    /// The pane's window is the current one of an attached session, so
+    /// someone may be looking at it.
+    pub visible: bool,
 }
 
 pub trait Mux {
@@ -70,6 +73,11 @@ pub trait Mux {
     /// Identifies the running server (`None` if none is running). Pane ids
     /// are only unique within one server, so callers pair them with this.
     fn server_id(&self) -> Result<Option<String>>;
+    /// [`Mux::server_id`] and [`Mux::panes`] together; backends override it
+    /// to answer both in one round trip.
+    fn live_panes(&self) -> Result<(Option<String>, Vec<PaneInfo>)> {
+        Ok((self.server_id()?, self.panes()?))
+    }
     /// The last `lines` lines of the pane's screen and scrollback.
     fn capture(&self, pane: &str, lines: usize) -> Result<String>;
     /// Pastes `text` into the pane and presses Enter.

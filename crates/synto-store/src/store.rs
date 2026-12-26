@@ -441,6 +441,15 @@ impl Store {
         let rows = stmt.query_map(params![worker_id, limit as i64], event_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+
+    /// SQLite's `data_version`: it changes whenever another connection (a
+    /// hook, the CLI, another dashboard thread) commits, and never for this
+    /// connection's own writes. Cheap enough to poll many times a second.
+    pub fn data_version(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
 }
 
 fn event_from_row(row: &Row<'_>) -> rusqlite::Result<Event> {
@@ -780,5 +789,29 @@ mod tests {
         store.delete_worker(a).unwrap();
         assert!(store.prs(a).unwrap().is_empty());
         assert_eq!(store.all_prs().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn data_version_tracks_other_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synto.db");
+        let watcher = Store::open(&path).unwrap();
+        let writer = Store::open(&path).unwrap();
+        let before = watcher.data_version().unwrap();
+        writer
+            .insert_worker(&NewWorker {
+                handle: HandleSpec::Exact("w".to_owned()),
+                agent: "claude".to_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+        let after = watcher.data_version().unwrap();
+        assert_ne!(before, after);
+        watcher.set_title(1, Some("mine")).unwrap();
+        assert_eq!(
+            watcher.data_version().unwrap(),
+            after,
+            "own writes don't count"
+        );
     }
 }

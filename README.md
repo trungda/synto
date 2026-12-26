@@ -150,6 +150,9 @@ you ── terminal app (iTerm, Ghostty) ── renders text, sends keys
   into them.
 - **synto** never sits between you and an agent. `synto-core` tells tmux what to do through
   `synto-mux`, and records status in SQLite through `synto-store`.
+- **The dashboard never waits on I/O.** A background loader thread does all the tmux, git,
+  transcript and SQLite work and sends the UI only what changed; the UI thread just draws (about
+  1 ms a frame). See [Performance](#performance).
 - **Status.** Every worker's window runs `<agent>; synto hook exit --code $?`, so any agent's exit
   is recorded. Claude workers also report through hooks installed per launch with
   `claude --settings ~/.synto/workers/<handle>/claude-settings.json` (your global Claude settings
@@ -165,6 +168,32 @@ you ── terminal app (iTerm, Ghostty) ── renders text, sends keys
   leniently.
 - **Handoff between agents** goes through files: each worker writes deliverables to its
   `outputs/` directory.
+
+## Performance
+
+The dashboard is built to stay instant with dozens of workers and long transcripts:
+
+- **Status in ~20–50 ms.** Hooks write to SQLite; the loader polls SQLite's `data_version` every
+  20 ms (a microsecond query that changes only when another process commits), so a status change
+  shows almost as soon as the hook fires.
+- **Live screen.** The selected worker's screen is captured 4× a second while the dashboard is on
+  screen, and once a second while you are in another window.
+- **Work only on change.** One `tmux list-panes` a second catches panes that died without a hook.
+  Transcripts are read incrementally and only when they grow; activity and sub-agents are cached
+  by file size and mtime; PRs are written only when a new one appears.
+- **Instant start.** The first frame is drawn from SQLite in about 1 ms. Transcripts are then
+  read in 4 MB chunks within a 30 ms budget per cycle (the selected worker first), so a cold
+  start over hundreds of MB never holds up status updates.
+
+Measured with `scripts/perf.sh` (40 Claude workers, 5 MB transcripts each):
+
+|                              | before     | now      |
+| ---------------------------- | ---------- | -------- |
+| hook → dashboard             | 500–750 ms | 20–50 ms |
+| UI thread blocked per second | ~34 ms     | 0        |
+| first frame                  | ~280 ms    | ~1 ms    |
+| CPU, dashboard on screen     | 3.5%       | 4.0%     |
+| CPU, dashboard hidden        | 3.5%       | 2.3%     |
 
 ## Configuration
 
@@ -230,4 +259,9 @@ running workers. Claude workers are told about these commands through their appe
 ```bash
 make build    make test    make lint    make fmt
 ./scripts/smoke.sh   # end-to-end against a private tmux server
+./scripts/perf.sh [WORKERS] [MB] [SECONDS]   # dashboard latency, CPU and per-phase timings
 ```
+
+`SYNTO_TRACE=1` makes the dashboard append per-phase timings (loader cycles, draws, startup) to
+`$SYNTO_HOME/trace.log`; `perf.sh` summarizes them. `cargo run --release -p synto-core --example
+transcript_perf [MB] [SUBAGENTS]` times transcript parsing alone.

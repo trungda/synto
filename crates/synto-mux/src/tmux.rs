@@ -241,36 +241,40 @@ impl Mux for Tmux {
     }
 
     fn panes(&self) -> Result<Vec<PaneInfo>> {
-        if !self.has_session()? {
-            return Ok(Vec::new());
-        }
-        let output = self.run(&[
+        Ok(self.live_panes()?.1)
+    }
+
+    fn live_panes(&self) -> Result<(Option<String>, Vec<PaneInfo>)> {
+        // One `list-panes -a` answers both: the server's pid and start time
+        // (as in `server_id`) on every line, and synto's panes among all.
+        let output = self.output(&[
             "list-panes",
-            "-s",
-            "-t",
-            &self.session_target(),
+            "-a",
             "-F",
-            "#{window_id} #{pane_id} #{pane_dead} #{pane_current_command}",
+            "#{session_name}\t#{pid}:#{start_time}\t\
+             #{window_id} #{pane_id} #{pane_dead} \
+             #{?#{&&:#{window_active},#{session_attached}},1,0} #{pane_current_command}",
         ])?;
-        output
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| {
-                let mut parts = line.splitn(4, ' ');
-                match (parts.next(), parts.next(), parts.next()) {
-                    (Some(window), Some(pane), Some(dead)) => Ok(PaneInfo {
-                        window: window.to_owned(),
-                        pane: pane.to_owned(),
-                        dead: dead == "1",
-                        current_command: parts.next().unwrap_or_default().to_owned(),
-                    }),
-                    _ => Err(MuxError::Parse {
-                        cmd: "list-panes".to_owned(),
-                        output: line.to_owned(),
-                    }),
-                }
-            })
-            .collect()
+        if !output.status.success() {
+            // No server running.
+            return Ok((None, Vec::new()));
+        }
+        let output = String::from_utf8_lossy(&output.stdout);
+        let mut server = None;
+        let mut panes = Vec::new();
+        for line in output.lines().filter(|line| !line.trim().is_empty()) {
+            let mut fields = line.splitn(3, '\t');
+            let (Some(session), Some(id), Some(pane)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                return Err(parse_error(line));
+            };
+            server.get_or_insert_with(|| id.to_owned());
+            if session == self.session {
+                panes.push(parse_pane_info(pane).ok_or_else(|| parse_error(line))?);
+            }
+        }
+        Ok((server, panes))
     }
 
     fn capture(&self, pane: &str, lines: usize) -> Result<String> {
@@ -437,6 +441,27 @@ fn parse_pane(output: String, cmd: &str) -> Result<PaneRef> {
 
 fn describe(args: &[&str]) -> String {
     format!("tmux {}", args.first().copied().unwrap_or_default())
+}
+
+/// `#{window_id} #{pane_id} #{pane_dead} <visible> #{pane_current_command}`.
+fn parse_pane_info(line: &str) -> Option<PaneInfo> {
+    let mut parts = line.splitn(5, ' ');
+    let (window, pane, dead, visible) =
+        (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    Some(PaneInfo {
+        window: window.to_owned(),
+        pane: pane.to_owned(),
+        dead: dead == "1",
+        visible: visible == "1",
+        current_command: parts.next().unwrap_or_default().to_owned(),
+    })
+}
+
+fn parse_error(line: &str) -> MuxError {
+    MuxError::Parse {
+        cmd: "list-panes".to_owned(),
+        output: line.to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -624,7 +649,12 @@ mod tests {
         tmux.ensure_window("dash", "cat").unwrap();
         let id = tmux.server_id().unwrap().unwrap();
         assert!(id.contains(':'), "{id}");
-        assert_eq!(tmux.server_id().unwrap(), Some(id));
+        assert_eq!(tmux.server_id().unwrap(), Some(id.clone()));
+        let (live_id, panes) = tmux.live_panes().unwrap();
+        assert_eq!(live_id, Some(id));
+        assert_eq!(panes, tmux.panes().unwrap());
+        assert_eq!(panes.len(), 1);
+        assert!(!panes[0].visible, "no client is attached");
     }
 
     #[test]
