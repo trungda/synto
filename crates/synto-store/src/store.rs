@@ -38,7 +38,8 @@ pub fn now_millis() -> i64 {
 
 const WORKER_COLUMNS: &str = "id, handle, title, project, agent, dir, worker_dir, repo, branch, \
                             base_ref, tmux_window, tmux_pane, status, exit_code, session_id, \
-                            transcript_path, parent_id, created_at, updated_at, tmux_server";
+                            transcript_path, parent_id, created_at, updated_at, tmux_server, \
+                              refreshing_since";
 
 /// Handle to the synto database.
 pub struct Store {
@@ -283,6 +284,49 @@ impl Store {
         )
     }
 
+    /// Starts a new conversation: `session_id` replaces the old one, and the
+    /// transcript is unknown until the new session's hooks report it.
+    pub fn start_session(&self, id: i64, session_id: Option<&str>) -> Result<()> {
+        self.update(
+            id,
+            "session_id = ?2, transcript_path = NULL",
+            params![id, session_id, now_millis()],
+        )
+    }
+
+    /// Marks a refresh of the worker as running. `false` if another refresh
+    /// started after `stale_before` (Unix ms) and still holds the mark.
+    pub fn claim_refresh(&self, id: i64, stale_before: i64) -> Result<bool> {
+        let claimed = self.conn.execute(
+            "UPDATE workers SET refreshing_since = ?2 WHERE id = ?1 \
+             AND (refreshing_since IS NULL OR refreshing_since < ?3)",
+            params![id, now_millis(), stale_before],
+        )?;
+        if claimed == 0 {
+            self.require_worker(id)?;
+        }
+        Ok(claimed > 0)
+    }
+
+    /// Clears the mark [`Store::claim_refresh`] set.
+    pub fn end_refresh(&self, id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE workers SET refreshing_since = NULL WHERE id = ?1",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    /// The worker's events of `kind`, oldest first.
+    pub fn events_of_kind(&self, worker_id: i64, kind: &str) -> Result<Vec<Event>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, worker_id, ts, source, kind, payload FROM events \
+             WHERE worker_id = ?1 AND kind = ?2 ORDER BY ts, id",
+        )?;
+        let rows = stmt.query_map(params![worker_id, kind], event_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// `assignments` uses `?1` for the id and the last parameter for
     /// `updated_at`.
     fn update(&self, id: i64, assignments: &str, params: &[&dyn rusqlite::ToSql]) -> Result<()> {
@@ -387,18 +431,20 @@ impl Store {
             "SELECT id, worker_id, ts, source, kind, payload FROM events \
              WHERE worker_id = ?1 ORDER BY ts DESC, id DESC LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![worker_id, limit as i64], |row| {
-            Ok(Event {
-                id: row.get(0)?,
-                worker_id: row.get(1)?,
-                ts: row.get(2)?,
-                source: row.get(3)?,
-                kind: row.get(4)?,
-                payload: row.get(5)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![worker_id, limit as i64], event_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+}
+
+fn event_from_row(row: &Row<'_>) -> rusqlite::Result<Event> {
+    Ok(Event {
+        id: row.get(0)?,
+        worker_id: row.get(1)?,
+        ts: row.get(2)?,
+        source: row.get(3)?,
+        kind: row.get(4)?,
+        payload: row.get(5)?,
+    })
 }
 
 fn worker_from_row(row: &Row<'_>) -> rusqlite::Result<Result<Worker>> {
@@ -428,6 +474,7 @@ fn worker_from_row(row: &Row<'_>) -> rusqlite::Result<Result<Worker>> {
         created_at: row.get(17)?,
         updated_at: row.get(18)?,
         tmux_server: row.get(19)?,
+        refreshing_since: row.get(20)?,
     }))
 }
 
@@ -547,6 +594,37 @@ mod tests {
             Store::open(&path).unwrap().list_workers().unwrap().len(),
             MAX
         );
+    }
+
+    #[test]
+    fn refresh_claims_are_exclusive_until_ended_or_stale() {
+        let store = Store::open_in_memory().unwrap();
+        let id = store.insert_worker(&new_worker("a")).unwrap().id;
+        assert!(store.claim_refresh(id, 0).unwrap());
+        assert!(store.require_worker(id).unwrap().refreshing_since.is_some());
+        assert!(!store.claim_refresh(id, 0).unwrap(), "already claimed");
+        // A claim older than the stale cutoff (a refresher that died) is taken over.
+        assert!(store.claim_refresh(id, now_millis() + 1).unwrap());
+        store.end_refresh(id).unwrap();
+        assert!(store.require_worker(id).unwrap().refreshing_since.is_none());
+        assert!(store.claim_refresh(id, 0).unwrap());
+        assert!(matches!(
+            store.claim_refresh(999, 0),
+            Err(StoreError::WorkerNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn start_session_forgets_the_old_transcript() {
+        let store = Store::open_in_memory().unwrap();
+        let id = store.insert_worker(&new_worker("a")).unwrap().id;
+        store
+            .set_session(id, Some("old"), Some("/t/old.jsonl"))
+            .unwrap();
+        store.start_session(id, Some("new")).unwrap();
+        let worker = store.require_worker(id).unwrap();
+        assert_eq!(worker.session_id.as_deref(), Some("new"));
+        assert_eq!(worker.transcript_path, None);
     }
 
     #[test]

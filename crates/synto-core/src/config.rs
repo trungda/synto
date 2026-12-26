@@ -34,6 +34,16 @@ max_running = 16
 max_depth = 2
 max_children = 8
 
+[refresh]
+# A long-lived worker's conversation grows; past a point Claude compacts it
+# (losing detail) and answers get worse. Refreshing checkpoints the worker's
+# notes and continues in a fresh conversation primed with them (`r`).
+# Flag workers whose context passes this many tokens.
+warn_tokens = 150000
+# Refresh automatically, between turns, once the context passes `auto_tokens`.
+auto = false
+auto_tokens = 200000
+
 # kind = "claude": full integration (hooks for status, exact resume, sub-agents).
 [agents.claude]
 kind = "claude"
@@ -77,7 +87,42 @@ pub struct Config {
     #[serde(default)]
     pub limits: Limits,
     #[serde(default)]
+    pub refresh: RefreshConfig,
+    #[serde(default)]
     pub agents: BTreeMap<String, AgentConfig>,
+}
+
+/// When a worker's conversation counts as heavy, and whether synto refreshes
+/// it on its own.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefreshConfig {
+    /// Context size (tokens) past which a worker is flagged.
+    #[serde(default = "default_warn_tokens")]
+    pub warn_tokens: u64,
+    /// Refresh automatically between turns once past `auto_tokens`.
+    #[serde(default)]
+    pub auto: bool,
+    #[serde(default = "default_auto_tokens")]
+    pub auto_tokens: u64,
+}
+
+impl Default for RefreshConfig {
+    fn default() -> Self {
+        RefreshConfig {
+            warn_tokens: default_warn_tokens(),
+            auto: false,
+            auto_tokens: default_auto_tokens(),
+        }
+    }
+}
+
+fn default_warn_tokens() -> u64 {
+    150_000
+}
+
+fn default_auto_tokens() -> u64 {
+    200_000
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -270,6 +315,11 @@ mod tests {
         assert_eq!(config.agent("claude").unwrap().kind, AgentKind::Claude);
         assert_eq!(config.agent("codex").unwrap().kind, AgentKind::Generic);
         assert!(config.agent("nope").is_err());
+        assert_eq!(config.refresh.warn_tokens, 150_000);
+        assert!(!config.refresh.auto);
+        // Configs written before `[refresh]` existed get the same defaults.
+        let old = Config::parse("default_agent = \"claude\"\n").unwrap();
+        assert_eq!(old.refresh.auto_tokens, 200_000);
     }
 
     #[test]

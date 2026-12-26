@@ -58,6 +58,36 @@ terminal = true # true: tmux window next to the agent; false: GUI app in the bac
 
 `terminal` is guessed when unset (`code`, `cursor`, `zed`, `subl`, JetBrains IDEs are GUI).
 
+### Long-lived workers: notes and refresh
+
+A conversation that runs for days grows heavy: Claude compacts it (losing detail) and answers
+get worse. Each Claude worker keeps running notes in `~/.synto/workers/<handle>/notes.md`
+(`$SYNTO_NOTES`): findings, decisions and why, open questions, next steps. It may edit that file
+without a permission prompt.
+
+The worker list flags a heavy conversation with `⚠`: its context passed `warn_tokens`, or Claude
+compacted it. The detail pane's `context` line shows the size. `r` on a live Claude worker
+refreshes it:
+
+1. it finishes its current turn;
+2. synto asks it to bring its notes up to date, and waits for that turn to end;
+3. synto restarts it in a new conversation (same name, directory and branch) whose first prompt
+   points at the notes, the original request and the old transcript, which it can search for
+   details.
+
+`synto refresh WORKER` does the same from a script (it blocks until done; `--now` skips the
+notes update). Token totals and PRs still include the conversations a worker was refreshed from.
+To refresh automatically between turns, turn on `auto`:
+
+```toml
+[refresh]
+warn_tokens = 150000 # flag workers past this context size
+auto = false # true: refresh once a turn ends past auto_tokens
+auto_tokens = 200000
+```
+
+Auto-refresh runs from the worker's own hooks, so it works with the dashboard closed.
+
 ### Pull requests
 
 PRs an agent opens are recorded with its worker: `gh pr create` output and Claude's own git

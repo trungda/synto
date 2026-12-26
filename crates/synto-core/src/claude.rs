@@ -34,7 +34,10 @@ const HOOKS: &[(&str, &str, bool)] = &[
 /// The worker and home are baked into the command rather than read from
 /// `SYNTO_WORKER` / `SYNTO_HOME`: wrappers that sandbox Claude (e.g. declawd) can
 /// strip the environment before hooks run.
-pub fn settings_json(synto_exe: &Path, home: &Path, worker_id: i64) -> Value {
+///
+/// The worker may edit its notes file (outside its working directory) without
+/// a permission prompt, so a refresh's checkpoint never stalls on one.
+pub fn settings_json(synto_exe: &Path, home: &Path, worker_id: i64, notes: &Path) -> Value {
     let exe = quote(&synto_exe.to_string_lossy());
     let home = quote(&home.to_string_lossy());
     let mut hooks = serde_json::Map::new();
@@ -47,7 +50,12 @@ pub fn settings_json(synto_exe: &Path, home: &Path, worker_id: i64) -> Value {
         }
         hooks.insert((*event).to_owned(), json!([entry]));
     }
-    json!({ "hooks": hooks })
+    // `//` starts an absolute path in Claude's permission rules.
+    let notes = format!("/{}", notes.display());
+    json!({
+        "hooks": hooks,
+        "permissions": { "allow": [format!("Read({notes})"), format!("Edit({notes})")] },
+    })
 }
 
 /// Whether `text` is a settings file [`settings_json`] wrote, i.e. one synto may
@@ -60,7 +68,21 @@ pub fn is_synto_settings(text: &str) -> bool {
     let Some(Value::Object(hooks)) = settings.get("hooks") else {
         return false;
     };
-    settings.len() == 1
+    // Besides hooks, synto writes only the notes file's permission rules.
+    let only_notes_rules = |permissions: &Value| {
+        permissions.as_object().is_some_and(|permissions| {
+            permissions.keys().all(|key| key == "allow")
+                && permissions["allow"].as_array().is_some_and(|rules| {
+                    rules.iter().all(|rule| {
+                        rule.as_str()
+                            .is_some_and(|rule| rule.ends_with("/notes.md)"))
+                    })
+                })
+        })
+    };
+    settings
+        .iter()
+        .all(|(key, value)| key == "hooks" || (key == "permissions" && only_notes_rules(value)))
         && hooks
             .values()
             .flat_map(|entries| entries.as_array().into_iter().flatten())
@@ -267,6 +289,33 @@ pub struct SessionStats {
     pub prs: Vec<PrRef>,
     /// Branches it pushed, with the directory it pushed from, in order.
     pub pushes: Vec<(PathBuf, Push)>,
+    /// Tokens in the main conversation's context as of its latest model call.
+    pub context: u64,
+    /// Times Claude compacted the conversation.
+    pub compactions: u32,
+}
+
+impl SessionStats {
+    /// Folds in an earlier session of the same worker (one it was refreshed
+    /// from): its usage, directories, PRs and pushes count too; the context
+    /// and compactions are the current session's alone.
+    pub fn absorb_earlier(&mut self, earlier: &SessionStats) {
+        self.usage += earlier.usage;
+        let mut dirs = earlier.dirs.clone();
+        dirs.retain(|dir| !self.dirs.contains(dir));
+        dirs.append(&mut self.dirs);
+        self.dirs = dirs;
+        for pr in &earlier.prs {
+            if !self.prs.contains(pr) {
+                self.prs.insert(0, pr.clone());
+            }
+        }
+        for push in &earlier.pushes {
+            if !self.pushes.contains(push) {
+                self.pushes.insert(0, push.clone());
+            }
+        }
+    }
 }
 
 /// Reads token usage and working directories from transcripts, parsing only
@@ -293,6 +342,9 @@ struct FileState {
     pr_creates: HashSet<String>,
     /// `git push` calls, by tool use id.
     git_pushes: HashSet<String>,
+    /// Context size as of the latest main-conversation model call.
+    context: u64,
+    compactions: u32,
 }
 
 impl TranscriptReader {
@@ -304,6 +356,8 @@ impl TranscriptReader {
             dirs: main.dirs.clone(),
             prs: main.prs.clone(),
             pushes: main.pushes.clone(),
+            context: main.context,
+            compactions: main.compactions,
         };
         if let Some(entries) = subagents_dir(transcript).and_then(|dir| std::fs::read_dir(dir).ok())
         {
@@ -350,10 +404,16 @@ impl TranscriptReader {
                 state.dirs.push(cwd);
             }
             state.note_git(&entry);
+            if is_compaction(&entry) {
+                state.compactions += 1;
+            }
             let message = &entry["message"];
             let usage = &message["usage"];
             if entry["type"] != "assistant" || !usage.is_object() {
                 continue;
+            }
+            if entry["isSidechain"] != true {
+                state.context = context_size(usage);
             }
             if let Some(id) = message["id"].as_str()
                 && !state.seen.insert(id.to_owned())
@@ -488,6 +548,39 @@ fn tool_output(entry: &Value) -> String {
     text
 }
 
+/// Tokens a model call's context held: its whole input (cached or not) plus
+/// what it wrote, which the next call carries.
+fn context_size(usage: &Value) -> u64 {
+    [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+        "output_tokens",
+    ]
+    .iter()
+    .map(|key| usage[*key].as_u64().unwrap_or_default())
+    .sum()
+}
+
+/// Claude Code marks where it compacted a conversation with a
+/// `compact_boundary` system entry.
+fn is_compaction(entry: &Value) -> bool {
+    entry["type"] == "system" && entry["subtype"] == "compact_boundary"
+}
+
+/// The session's current context size, from the end of its transcript; for
+/// callers (hooks) that can't keep a [`TranscriptReader`] around. `None` if
+/// the tail holds no model call.
+pub fn context_tokens(transcript: &Path) -> Option<u64> {
+    let tail = read_tail(transcript, 512 * 1024)?;
+    tail.lines().rev().find_map(|line| {
+        let entry = serde_json::from_str::<Value>(line).ok()?;
+        let usage = &entry["message"]["usage"];
+        (entry["type"] == "assistant" && entry["isSidechain"] != true && usage.is_object())
+            .then(|| context_size(usage))
+    })
+}
+
 fn subagents_dir(transcript: &Path) -> Option<PathBuf> {
     let stem = transcript.file_stem()?;
     Some(transcript.with_file_name(stem).join("subagents"))
@@ -554,7 +647,12 @@ mod tests {
 
     #[test]
     fn settings_cover_every_hook() {
-        let settings = settings_json(Path::new("/opt/my synto"), Path::new("/h/.synto"), 7);
+        let settings = settings_json(
+            Path::new("/opt/my synto"),
+            Path::new("/h/.synto"),
+            7,
+            Path::new("/h/.synto/workers/w/notes.md"),
+        );
         for (event, arg, _) in HOOKS {
             let command = settings["hooks"][event][0]["hooks"][0]["command"]
                 .as_str()
@@ -566,6 +664,14 @@ mod tests {
         }
         assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "*");
         assert!(settings["hooks"]["Stop"][0].get("matcher").is_none());
+        // The notes file is editable without a permission prompt.
+        assert_eq!(
+            settings["permissions"]["allow"],
+            json!([
+                "Read(//h/.synto/workers/w/notes.md)",
+                "Edit(//h/.synto/workers/w/notes.md)"
+            ])
+        );
     }
 
     fn usage_line(id: &str, input: u64, output: u64) -> String {
@@ -627,6 +733,64 @@ mod tests {
         .unwrap();
         let usage = reader.session(&transcript).usage;
         assert_eq!((usage.input, usage.output), (1 + 2 + 3, 5 + 7 + 11));
+    }
+
+    #[test]
+    fn tracks_context_size_and_compactions() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("sid.jsonl");
+        let call = |id: &str, cache_read: u64, sidechain: bool| {
+            json!({"type": "assistant", "isSidechain": sidechain, "message": {"id": id, "usage": {
+                "input_tokens": 1, "cache_creation_input_tokens": 10,
+                "cache_read_input_tokens": cache_read, "output_tokens": 5}}})
+        };
+        let compacted = json!({"type": "system", "subtype": "compact_boundary"});
+        let lines = [
+            call("m1", 100, false),
+            call("m2", 5000, false),
+            // A sub-agent's call in the main file doesn't size the main context.
+            call("m3", 90000, true),
+            compacted,
+            call("m4", 900, false),
+        ];
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(&transcript, text).unwrap();
+
+        let stats = TranscriptReader::default().session(&transcript);
+        assert_eq!((stats.context, stats.compactions), (916, 1));
+        assert_eq!(context_tokens(&transcript), Some(916));
+        assert_eq!(context_tokens(&dir.path().join("missing.jsonl")), None);
+    }
+
+    #[test]
+    fn earlier_sessions_add_usage_but_not_context() {
+        let pr = |n| PrRef::parse(&format!("https://github.com/o/r/pull/{n}")).unwrap();
+        let mut current = SessionStats {
+            usage: Usage {
+                output: 5,
+                ..Default::default()
+            },
+            dirs: vec!["/b".into()],
+            prs: vec![pr(2)],
+            context: 10,
+            compactions: 0,
+            ..Default::default()
+        };
+        current.absorb_earlier(&SessionStats {
+            usage: Usage {
+                output: 7,
+                ..Default::default()
+            },
+            dirs: vec!["/a".into(), "/b".into()],
+            prs: vec![pr(1), pr(2)],
+            context: 999,
+            compactions: 3,
+            ..Default::default()
+        });
+        assert_eq!(current.usage.output, 12);
+        assert_eq!(current.dirs, [PathBuf::from("/a"), PathBuf::from("/b")]);
+        assert_eq!(current.prs, [pr(1), pr(2)]);
+        assert_eq!((current.context, current.compactions), (10, 0));
     }
 
     #[test]
@@ -737,7 +901,13 @@ To github.com:o/r.git
 
     #[test]
     fn recognises_only_its_own_settings() {
-        let ours = settings_json(Path::new("/bin/synto"), Path::new("/h"), 1).to_string();
+        let ours = settings_json(
+            Path::new("/bin/synto"),
+            Path::new("/h"),
+            1,
+            Path::new("/h/w/notes.md"),
+        )
+        .to_string();
         assert!(is_synto_settings(&ours));
         // Settings written before tasks were renamed to workers.
         assert!(is_synto_settings(&ours.replace(" --worker ", " --task ")));
@@ -748,6 +918,19 @@ To github.com:o/r.git
             r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "say done"}]}]}}"#
         ));
         assert!(!is_synto_settings("not json"));
+        // Hooks alone (as written before notes permissions) are still ours;
+        // permissions beyond the notes rules are not.
+        let mut hooks_only = settings_json(
+            Path::new("/bin/synto"),
+            Path::new("/h"),
+            1,
+            Path::new("/h/w/notes.md"),
+        );
+        hooks_only.as_object_mut().unwrap().remove("permissions");
+        assert!(is_synto_settings(&hooks_only.to_string()));
+        let mut broader = hooks_only.clone();
+        broader["permissions"] = json!({"allow": ["Bash"]});
+        assert!(!is_synto_settings(&broader.to_string()));
     }
 
     #[test]

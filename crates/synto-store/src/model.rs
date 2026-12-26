@@ -95,6 +95,8 @@ pub struct Worker {
     pub parent_id: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// When the refresh now running started (Unix ms), if one is.
+    pub refreshing_since: Option<i64>,
 }
 
 impl Worker {

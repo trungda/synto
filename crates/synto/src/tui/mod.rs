@@ -18,6 +18,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 use synto_core::claude::{self, Activity, SessionStats, Subagent, TranscriptReader, Usage};
+use synto_core::config::AgentKind;
 use synto_core::ops::{DASHBOARD_WINDOW, Opened, RemoveOptions, dashboard_command};
 use synto_core::{NewWorkerRequest, Synto, worktree};
 use synto_mux::{Mux, PaneRef};
@@ -231,8 +232,8 @@ pub struct App<'a> {
     pub prs: HashMap<i64, Vec<Pr>>,
     pr_watcher: PrWatcher,
     /// Transcripts found by session id, for workers whose hooks never reported
-    /// one.
-    found_transcripts: HashMap<i64, PathBuf>,
+    /// one. Keyed by session, since a refresh gives the worker a new one.
+    found_transcripts: HashMap<String, PathBuf>,
     last_refresh: Instant,
     dirty: bool,
 }
@@ -315,11 +316,12 @@ impl<'a> App<'a> {
         if let Some(path) = &worker.transcript_path {
             return Some(PathBuf::from(path));
         }
-        if let Some(path) = self.found_transcripts.get(&worker.id) {
+        let session = worker.session_id.as_ref()?;
+        if let Some(path) = self.found_transcripts.get(session) {
             return Some(path.clone());
         }
         let path = self.synto.transcript(worker)?;
-        self.found_transcripts.insert(worker.id, path.clone());
+        self.found_transcripts.insert(session.clone(), path.clone());
         Some(path)
     }
 
@@ -328,8 +330,24 @@ impl<'a> App<'a> {
         self.stats = workers
             .iter()
             .filter_map(|worker| {
-                let transcript = self.transcript(worker)?;
-                Some((worker.id, self.transcripts.session(&transcript)))
+                // Conversations the worker was refreshed from still count
+                // towards its usage, PRs and repos.
+                let earlier = self
+                    .synto
+                    .earlier_transcripts(worker.id)
+                    .unwrap_or_default();
+                let current = self.transcript(worker);
+                if current.is_none() && earlier.is_empty() {
+                    return None;
+                }
+                let mut stats = current
+                    .map(|transcript| self.transcripts.session(&transcript))
+                    .unwrap_or_default();
+                for transcript in earlier.iter().rev() {
+                    let before = self.transcripts.session(transcript);
+                    stats.absorb_earlier(&before);
+                }
+                Some((worker.id, stats))
             })
             .collect();
     }
@@ -688,6 +706,31 @@ impl<'a> App<'a> {
             KeyCode::Char('e') => self.mode = Mode::Rename(Input::with(worker.name())),
             KeyCode::Char('x') => self.mode = Mode::Confirm(Confirm::Stop(worker.handle)),
             KeyCode::Char('D') => self.mode = Mode::Confirm(Confirm::Remove(worker.handle)),
+            KeyCode::Char('r') if worker.status.is_live() => {
+                let claude = self
+                    .synto
+                    .config
+                    .agents
+                    .get(&worker.agent)
+                    .is_some_and(|agent| agent.kind == AgentKind::Claude);
+                if worker.refreshing_since.is_some() {
+                    self.info(format!("`{}` is already being refreshed", worker.name()));
+                } else if !claude {
+                    self.info(format!(
+                        "`{}` is running; only Claude workers can be refreshed",
+                        worker.name()
+                    ));
+                } else {
+                    match self.synto.spawn_refresh(&worker) {
+                        Ok(()) => self.info(format!(
+                            "refreshing `{}`: it updates its notes after this turn, then restarts fresh",
+                            worker.name()
+                        )),
+                        Err(err) => self.error(format!("refresh: {err}")),
+                    }
+                }
+                self.dirty = true;
+            }
             KeyCode::Char('r') => {
                 match self.synto.resume(&worker.handle) {
                     Ok(resumed) if resumed.tmux_pane == worker.tmux_pane => {

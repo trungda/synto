@@ -67,6 +67,14 @@ enum Command {
         #[arg(long)]
         attach: bool,
     },
+    /// Continue a Claude worker in a fresh conversation primed with its notes.
+    /// A live worker first finishes its turn and updates its notes.
+    Refresh {
+        worker: String,
+        /// Restart right away, without asking the worker to update its notes.
+        #[arg(long)]
+        now: bool,
+    },
     /// Delete a worker: pane, worktree, worker directory and history.
     Rm {
         worker: String,
@@ -173,6 +181,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             Some(worker) if !all => cli::resume(&synto, &worker, attach),
             _ => cli::resume_lost(&synto),
         },
+        Command::Refresh { worker, now } => cli::refresh(&synto, &worker, now),
         Command::Rm {
             worker,
             force,

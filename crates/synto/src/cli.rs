@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use synto_core::ops::{RemoveOptions, worker_from_env};
+use synto_core::ops::{RefreshOptions, RemoveOptions, worker_from_env};
 use synto_core::{NewWorkerRequest, Synto, claude};
 use synto_mux::Mux;
 use synto_store::Status;
@@ -276,6 +276,19 @@ pub fn resume(synto: &Synto, key: &str, then_attach: bool) -> anyhow::Result<()>
     if then_attach {
         attach(synto, key)?;
     }
+    Ok(())
+}
+
+pub fn refresh(synto: &Synto, key: &str, now: bool) -> anyhow::Result<()> {
+    let worker = synto.worker(key)?;
+    if !now && worker.status.is_live() {
+        eprintln!(
+            "synto: refreshing `{}`: waiting for its turn to end, then for it to update its notes",
+            worker.handle
+        );
+    }
+    let worker = synto.refresh(key, RefreshOptions { now })?;
+    println!("{} {}", worker.handle, worker.status);
     Ok(())
 }
 

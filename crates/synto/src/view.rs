@@ -81,6 +81,29 @@ pub fn usage(usage: &Usage) -> String {
     )
 }
 
+/// How heavy a Claude worker's conversation is, for the worker list: shown
+/// while a refresh runs, once the context passes `warn_tokens`, or once
+/// Claude has compacted it (detail was lost, however small it is now).
+/// `None` while the conversation is fine.
+pub fn context_sign(
+    context: u64,
+    compactions: u32,
+    warn_tokens: u64,
+    refreshing: bool,
+) -> Option<String> {
+    if refreshing {
+        return Some("⟳ refreshing".to_owned());
+    }
+    let mut parts = Vec::new();
+    if context >= warn_tokens {
+        parts.push(format!("{} ctx", tokens(context)));
+    }
+    if compactions > 0 {
+        parts.push(format!("compacted {compactions}×"));
+    }
+    (!parts.is_empty()).then(|| format!("⚠ {} · r refresh", parts.join(" · ")))
+}
+
 /// Compact age: `42s`, `5m`, `3h`, `2d`.
 pub fn age(since_ms: i64) -> String {
     let secs = (now_millis() - since_ms).max(0) / 1000;
@@ -136,6 +159,23 @@ mod tests {
         assert_eq!(usage(&Usage::default()), "0 in (0% cached) · 0 out");
     }
 
+    #[test]
+    fn context_sign_flags_heavy_or_compacted_conversations() {
+        assert_eq!(context_sign(10_000, 0, 150_000, false), None);
+        assert_eq!(
+            context_sign(162_000, 0, 150_000, false).as_deref(),
+            Some("⚠ 162k ctx · r refresh")
+        );
+        assert_eq!(
+            context_sign(20_000, 2, 150_000, false).as_deref(),
+            Some("⚠ compacted 2× · r refresh")
+        );
+        assert_eq!(
+            context_sign(200_000, 1, 150_000, true).as_deref(),
+            Some("⟳ refreshing")
+        );
+    }
+
     fn worker(id: i64, parent: Option<i64>) -> Worker {
         Worker {
             id,
@@ -158,6 +198,7 @@ mod tests {
             parent_id: parent,
             created_at: 0,
             updated_at: 0,
+            refreshing_since: None,
         }
     }
 

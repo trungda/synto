@@ -1,6 +1,6 @@
 /// Ordered schema migrations; `PRAGMA user_version` records how many ran.
 /// Never edit a migration that has shipped; append a new one.
-pub(crate) const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5];
+pub(crate) const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6];
 
 /// Initial schema: tasks keyed by a user-chosen text id.
 const V1: &str = r#"
@@ -138,6 +138,12 @@ DROP INDEX prs_task;
 CREATE INDEX workers_parent ON workers(parent_id);
 CREATE INDEX events_worker ON events(worker_id, ts);
 CREATE INDEX prs_worker ON prs(worker_id);
+"#;
+
+/// When a refresh of the worker started (Unix ms), while one runs: the
+/// refresher sets it so two refreshes never run at once.
+const V6: &str = r#"
+ALTER TABLE workers ADD COLUMN refreshing_since INTEGER;
 "#;
 
 #[cfg(test)]

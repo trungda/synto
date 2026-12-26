@@ -7,7 +7,7 @@ use synto_store::{Status, now_millis};
 
 use super::input::Input;
 use super::{App, Confirm, Mode, NewForm};
-use crate::view::{age, glyph, tilde, usage};
+use crate::view::{age, context_sign, glyph, tilde, tokens, usage};
 
 pub fn draw(frame: &mut Frame<'_>, app: &mut App<'_>) {
     let [header, body, footer] = Layout::vertical([
@@ -118,6 +118,18 @@ fn draw_list(frame: &mut Frame<'_>, area: Rect, app: &App<'_>) {
             if worker.status == Status::Waiting {
                 spans.push(Span::styled("  needs you", status_style(Status::Waiting)));
             }
+            let stats = app.stats.get(&worker.id);
+            if let Some(sign) = context_sign(
+                stats.map_or(0, |stats| stats.context),
+                stats.map_or(0, |stats| stats.compactions),
+                app.synto.config.refresh.warn_tokens,
+                worker.refreshing_since.is_some(),
+            ) {
+                spans.push(Span::styled(
+                    format!("  {sign}"),
+                    Style::new().fg(Color::Yellow),
+                ));
+            }
             ListItem::new(Line::from(spans))
         })
         .collect();
@@ -194,6 +206,26 @@ fn draw_detail(frame: &mut Frame<'_>, area: Rect, app: &App<'_>) {
     }
     if let Some(stats) = app.stats.get(&worker.id) {
         field(&mut lines, "tokens", usage(&stats.usage));
+        let refresh = &app.synto.config.refresh;
+        let mut context = format!(
+            "{} (flagged at {}",
+            tokens(stats.context),
+            tokens(refresh.warn_tokens)
+        );
+        if refresh.auto {
+            context.push_str(&format!(
+                ", auto-refresh at {}",
+                tokens(refresh.auto_tokens)
+            ));
+        }
+        context.push(')');
+        if stats.compactions > 0 {
+            context.push_str(&format!(" · compacted {}×", stats.compactions));
+        }
+        if worker.refreshing_since.is_some() {
+            context.push_str(" · refreshing");
+        }
+        field(&mut lines, "context", context);
     }
     // Only worth a section when the agent left its own directory.
     if detail.repos.iter().any(|repo| !repo.own) {
@@ -368,7 +400,7 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App<'_>) {
             Some((text, true)) => Line::from(format!(" {text}")).red(),
             Some((text, false)) => Line::from(format!(" {text}")).green(),
             None => Line::from(
-                " enter jump · o editor · n new · m message · e rename · r resume · x stop · d diff · D remove · ? help · q quit",
+                " enter jump · o editor · n new · m message · e rename · r refresh/resume · x stop · d diff · D remove · ? help · q quit",
             )
             .dark_gray(),
         },
@@ -418,7 +450,9 @@ o       open the repo the agent last worked in with your editor
         ([editor] in config.toml; default $VISUAL / $EDITOR / code)
 m       type a message into the agent (paste works, multi-line ok)
 e       rename the worker (display name only)
-r       resume a stopped worker's conversation in a new pane
+r       refresh a live Claude worker: it updates its notes, then continues in a
+        fresh conversation primed with them (⚠ marks heavy conversations);
+        on a stopped worker, resume its conversation in a new pane
 R       resume every worker lost when tmux went away (crash, reboot)
 x       stop: kill the pane, keep dir / worktree / history
 d       diff of the worker's worktree since it started
@@ -434,7 +468,7 @@ Statuses: ● running  ◉ waiting for you  ○ idle  ◌ starting  ✓ exited  
 Claude workers report status through hooks (or, if those never run, their
 transcript); other agents show running until they exit (the screen line shows when output last changed).
 
-CLI: synto new/ls/show/send/stop/resume/rm/path/wait/diff — see synto --help";
+CLI: synto new/ls/show/send/stop/resume/refresh/rm/path/wait/diff — see synto --help";
     frame.render_widget(
         Paragraph::new(text).block(
             Block::bordered()

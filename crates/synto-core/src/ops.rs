@@ -3,14 +3,15 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use synto_mux::{Mux, PaneInfo, PaneRef, SpawnSpec, Tmux};
-use synto_store::{Caps, HandleSpec, Location, NewWorker, Status, Store, Worker};
+use synto_store::{Caps, HandleSpec, Location, NewWorker, Status, Store, Worker, now_millis};
 
 use crate::agent::{LaunchContext, LaunchMode, agent_command, pane_command, reports_status};
 use crate::config::{AgentConfig, AgentKind, Config};
 use crate::error::IoContext;
-use crate::paths::{Home, outputs_dir};
+use crate::paths::{Home, notes_file, outputs_dir};
 use crate::pr::PrRef;
 use crate::shell::quote;
 use crate::{Error, Result, claude, worktree};
@@ -44,6 +45,21 @@ pub fn dashboard_command(exe: &Path, root: &Path) -> String {
 
 const PROMPT_FILE: &str = "prompt.md";
 const SYSTEM_PROMPT_FILE: &str = "system-prompt.md";
+/// First prompt of the fresh conversation a refresh starts.
+const REFRESH_PROMPT_FILE: &str = "refresh-prompt.md";
+
+/// A refresh mark older than this belongs to a refresher that died; another
+/// refresh may take over.
+const REFRESH_STALE_MS: i64 = 60 * 60 * 1000;
+/// Longest a refresh waits for the worker to finish its turn, and then for
+/// the checkpoint turn.
+const TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// After a failed refresh, auto-refresh holds off this long before retrying.
+const AUTO_RETRY_MS: i64 = 30 * 60 * 1000;
+#[cfg(not(test))]
+const POLL: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const POLL: Duration = Duration::from_millis(10);
 const CLAUDE_SETTINGS_FILE: &str = "claude-settings.json";
 /// Project-local Claude settings, relative to the agent's directory.
 const CLAUDE_LOCAL_SETTINGS_FILE: &str = ".claude/settings.local.json";
@@ -77,6 +93,12 @@ pub struct NewWorkerRequest {
     pub project: Option<String>,
     /// Parent worker, by id or handle.
     pub parent: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RefreshOptions {
+    /// Restart right away, without asking the worker to update its notes.
+    pub now: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -249,7 +271,7 @@ impl<M: Mux> Synto<M> {
         };
         let system_prompt_file = write_file(
             &worker_dir.join(SYSTEM_PROMPT_FILE),
-            &system_prompt(&worker.handle, &outputs),
+            &system_prompt(&worker.handle, &outputs, &notes_file(&worker_dir)),
         )?;
         let settings_file = match agent.kind {
             AgentKind::Claude => Some(self.write_claude_settings(
@@ -300,6 +322,7 @@ impl<M: Mux> Synto<M> {
             &self.exe,
             self.home.root(),
             worker_id,
+            &notes_file(worker_dir),
         ))
         .unwrap_or_default();
         let local = dir.join(CLAUDE_LOCAL_SETTINGS_FILE);
@@ -332,6 +355,10 @@ impl<M: Mux> Synto<M> {
             (WORKER_ENV.to_owned(), worker.id.to_string()),
             ("SYNTO_HOME".to_owned(), path_string(self.home.root())),
             ("SYNTO_OUTPUTS".to_owned(), path_string(ctx.outputs_dir)),
+            (
+                "SYNTO_NOTES".to_owned(),
+                path_string(&notes_file(ctx.worker_dir)),
+            ),
         ];
         if let Ok(path) = std::env::var("PATH") {
             env.push(("PATH".to_owned(), path));
@@ -630,6 +657,186 @@ impl<M: Mux> Synto<M> {
         Ok(self.store.require_worker(worker.id)?)
     }
 
+    /// Continues a Claude worker in a fresh conversation primed with its notes,
+    /// for when the old one has grown heavy. Unless `opts.now`, a live worker
+    /// first finishes its turn, then is asked to update its notes, and is
+    /// restarted once that turn ends. Blocks until done (up to
+    /// 30 minutes per wait); the dashboard and auto-refresh run it in
+    /// the background with [`spawn_refresh`].
+    pub fn refresh(&self, key: &str, opts: RefreshOptions) -> Result<Worker> {
+        let worker = self.worker(key)?;
+        let agent = self.config.agent(&worker.agent)?.clone();
+        if agent.kind != AgentKind::Claude {
+            return Err(Error::Invalid(format!(
+                "`{}` runs `{}`; only Claude workers can be refreshed",
+                worker.handle, worker.agent
+            )));
+        }
+        if !self
+            .store
+            .claim_refresh(worker.id, now_millis() - REFRESH_STALE_MS)?
+        {
+            return Err(Error::Invalid(format!(
+                "`{}` is already being refreshed",
+                worker.handle
+            )));
+        }
+        let result = self.refresh_claimed(&worker, &agent, opts);
+        let _ = self.store.end_refresh(worker.id);
+        if let Err(err) = &result {
+            let payload = serde_json::json!({ "error": err.to_string() }).to_string();
+            let _ = self
+                .store
+                .record_event(worker.id, "synto", "refresh-failed", Some(&payload));
+        }
+        // Re-read: the row `refresh_claimed` returned still had the mark.
+        result.and_then(|_| Ok(self.store.require_worker(worker.id)?))
+    }
+
+    fn refresh_claimed(
+        &self,
+        worker: &Worker,
+        agent: &AgentConfig,
+        opts: RefreshOptions,
+    ) -> Result<Worker> {
+        let live = worker.status.is_live() && self.pane(worker)?.is_some();
+        if live && !opts.now {
+            self.wait_for(worker, "finish its turn", |w| w.status == Status::Idle)?;
+            let notes = notes_file(Path::new(&worker.worker_dir));
+            let sent_at = now_millis();
+            self.send(&worker.handle, &checkpoint_message(&notes))?;
+            self.store
+                .record_event(worker.id, "synto", "checkpoint", None)?;
+            self.wait_for(worker, "update its notes", |w| {
+                self.turn_ended_since(w.id, sent_at)
+            })?;
+        }
+        self.restart_fresh(worker, agent)
+    }
+
+    /// Polls (reconciling, so the transcript fallback applies) until `done`
+    /// holds for the worker. Fails if the worker stops or [`TURN_TIMEOUT`]
+    /// passes.
+    fn wait_for(&self, worker: &Worker, what: &str, done: impl Fn(&Worker) -> bool) -> Result<()> {
+        let deadline = Instant::now() + TURN_TIMEOUT;
+        loop {
+            self.reconcile()?;
+            let current = self.store.require_worker(worker.id)?;
+            if !current.status.is_live() {
+                return Err(Error::Invalid(format!(
+                    "`{}` stopped ({}) while waiting for it to {what}",
+                    worker.handle, current.status
+                )));
+            }
+            if done(&current) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::Invalid(format!(
+                    "timed out waiting for `{}` to {what}",
+                    worker.handle
+                )));
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+
+    /// Whether a turn of the worker ended after `since` (Unix ms): its Stop
+    /// hook fired, or, without hooks, its transcript went idle.
+    fn turn_ended_since(&self, worker_id: i64, since: i64) -> bool {
+        self.store
+            .recent_events(worker_id, 20)
+            .unwrap_or_default()
+            .iter()
+            .any(|event| {
+                event.ts > since
+                    && matches!(
+                        (event.source.as_str(), event.kind.as_str()),
+                        ("hook", "stop") | ("transcript", "idle")
+                    )
+            })
+    }
+
+    /// Kills the worker's pane and starts a new conversation (a new session
+    /// id) whose first prompt points at the notes and the old transcript.
+    fn restart_fresh(&self, worker: &Worker, agent: &AgentConfig) -> Result<Worker> {
+        if let Some(pane) = self.pane(worker)? {
+            self.mux.kill(&pane)?;
+        }
+        let worker_dir = PathBuf::from(&worker.worker_dir);
+        let outputs = outputs_dir(&worker_dir);
+        let notes = notes_file(&worker_dir);
+        let previous = self.transcript(worker);
+        let original = worker_dir.join(PROMPT_FILE);
+        let prompt_file = write_file(
+            &worker_dir.join(REFRESH_PROMPT_FILE),
+            &refresh_prompt(
+                &worker.handle,
+                &notes,
+                original.exists().then_some(original.as_path()),
+                previous.as_deref(),
+            ),
+        )?;
+        let system_prompt_file = write_file(
+            &worker_dir.join(SYSTEM_PROMPT_FILE),
+            &system_prompt(&worker.handle, &outputs, &notes),
+        )?;
+        let settings = self.write_claude_settings(
+            worker.id,
+            &worker_dir,
+            Path::new(&worker.dir),
+            worker.repo.is_some(),
+        )?;
+        let session_id = agent.session_id.then(|| uuid::Uuid::new_v4().to_string());
+        let payload = serde_json::json!({
+            "session_id": worker.session_id,
+            "transcript": previous.as_deref().map(path_string),
+        })
+        .to_string();
+        self.store.start_session(worker.id, session_id.as_deref())?;
+        self.store
+            .record_event(worker.id, "synto", "refreshed", Some(&payload))?;
+        let ctx = LaunchContext {
+            worker_id: &worker.handle,
+            worker_dir: &worker_dir,
+            outputs_dir: &outputs,
+            prompt_file: Some(&prompt_file),
+            system_prompt_file: Some(&system_prompt_file),
+            settings_file: Some(&settings),
+            session_id: session_id.as_deref(),
+            synto_exe: &self.exe,
+        };
+        self.launch(
+            worker,
+            agent,
+            Path::new(&worker.dir),
+            &ctx,
+            LaunchMode::Start,
+        )?;
+        Ok(self.store.require_worker(worker.id)?)
+    }
+
+    /// Transcripts of the conversations the worker was refreshed from, oldest
+    /// first.
+    pub fn earlier_transcripts(&self, worker_id: i64) -> Result<Vec<PathBuf>> {
+        Ok(self
+            .store
+            .events_of_kind(worker_id, "refreshed")?
+            .iter()
+            .filter_map(|event| {
+                let payload: serde_json::Value =
+                    serde_json::from_str(event.payload.as_deref()?).ok()?;
+                payload["transcript"].as_str().map(PathBuf::from)
+            })
+            .collect())
+    }
+
+    /// Starts `synto refresh` for the worker in the background (see
+    /// [`spawn_refresh`]).
+    pub fn spawn_refresh(&self, worker: &Worker) -> Result<()> {
+        spawn_refresh(&self.exe, self.home.root(), worker.id)
+    }
+
     /// Deletes the worker: pane, worktree, synto's worker directory and its row.
     pub fn remove(&self, key: &str, opts: RemoveOptions) -> Result<()> {
         let worker = self.worker(key)?;
@@ -724,20 +931,111 @@ impl Created {
     }
 }
 
-fn system_prompt(handle: &str, outputs: &Path) -> String {
+/// Runs `synto refresh <id>` in the background, detached from the caller so
+/// it outlives it: the dashboard may quit, and a hook runs inside the very
+/// pane the refresh kills. `nohup` shields it from that pane's hangup.
+pub fn spawn_refresh(exe: &Path, home: &Path, worker_id: i64) -> Result<()> {
+    let command = format!(
+        "nohup {} refresh {worker_id} >/dev/null 2>&1 &",
+        quote(&path_string(exe))
+    );
+    let status = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&command)
+        .env("SYNTO_HOME", home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context(|| format!("run `{command}`"))?;
+    if !status.success() {
+        return Err(Error::Invalid(format!("`{command}` failed ({status})")));
+    }
+    Ok(())
+}
+
+/// Whether a Stop hook should start an automatic refresh: auto-refresh is on,
+/// the context passed `auto_tokens`, no refresh is running (the checkpoint
+/// turn's own Stop must not start another), and none failed recently.
+pub fn auto_refresh_due(
+    config: &crate::config::RefreshConfig,
+    worker: &Worker,
+    context: u64,
+    last_failure: Option<i64>,
+) -> bool {
+    let now = now_millis();
+    config.auto
+        && context >= config.auto_tokens
+        && worker
+            .refreshing_since
+            .is_none_or(|since| since < now - REFRESH_STALE_MS)
+        && last_failure.is_none_or(|at| at < now - AUTO_RETRY_MS)
+}
+
+/// Typed into the worker before a refresh restarts it.
+fn checkpoint_message(notes: &Path) -> String {
+    format!(
+        "[synto] Checkpoint before a refresh: you will continue in a fresh conversation that \
+         starts from your notes, without this one. Update {} now so a fresh you can pick up \
+         seamlessly: findings (with sources), decisions and why (including rejected options), \
+         current state, open questions and next steps. Then reply \"notes updated\" and stop.",
+        notes.display()
+    )
+}
+
+/// First prompt of a refreshed worker's new conversation.
+fn refresh_prompt(
+    handle: &str,
+    notes: &Path,
+    original: Option<&Path>,
+    previous: Option<&Path>,
+) -> String {
+    let mut text = format!(
+        "You are synto worker `{handle}`, continuing in a fresh conversation: the previous one \
+         was refreshed because it had grown long.\n\n\
+         - Read your notes first: {}. They hold what you established so far. If the file is \
+         missing or thin, rebuild them from the previous conversation.\n",
+        notes.display()
+    );
+    if let Some(original) = original {
+        text.push_str(&format!(
+            "- The human's original request is in {}.\n",
+            original.display()
+        ));
+    }
+    if let Some(previous) = previous {
+        text.push_str(&format!(
+            "- The previous conversation is at {} (JSON lines). Search it for details the \
+             notes lack rather than reading it whole.\n",
+            previous.display()
+        ));
+    }
+    text.push_str(
+        "\nThen tell the human in a few lines where things stand and what is next, and wait for \
+         their instructions.",
+    );
+    text
+}
+
+fn system_prompt(handle: &str, outputs: &Path, notes: &Path) -> String {
     format!(
         "You are running as synto worker `{handle}`; a human supervises many such workers from the \
          synto dashboard.\n\
          - Write deliverables (reports, designs, reviews) to {outputs} (also in $SYNTO_OUTPUTS).\n\
+         - Keep running notes in {notes} (also in $SYNTO_NOTES): what you established (with \
+         sources), decisions and why (including what you rejected), open questions and next \
+         steps. Update them at milestones. When this conversation grows long, the human may \
+         refresh you: you continue in a fresh conversation that starts from these notes.\n\
          - To delegate work to a separate agent the human can watch, run \
-         `synto new '<worker description>'`; it prints the new worker's handle. Add \
+         `synto new '<what it should do>'`; it prints the new worker's handle. Add \
          `--repo <path>` for a git worktree, `--agent <name>` to pick the agent. \
          `synto wait <handle>` blocks until it stops, `synto path <handle> --outputs` prints \
          its outputs directory and `synto ls` lists workers. Prefer this over invoking other \
          agent CLIs directly.\n\
          - PRs you open with `gh pr create` are recorded for the human automatically; for a PR \
          opened any other way, run `synto pr add <url>`.\n",
-        outputs = outputs.display()
+        outputs = outputs.display(),
+        notes = notes.display()
     )
 }
 
@@ -945,6 +1243,205 @@ mod tests {
 
     fn fixture() -> Fixture {
         fixture_with(FakeMux::default(), "")
+    }
+
+    /// Like [`fixture`], with the database in a file so another thread (a
+    /// stand-in for the worker's hooks) can write to it.
+    fn fixture_on_disk() -> Fixture {
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = Home::at(home_dir.path());
+        let synto = Synto::with_parts(
+            home.clone(),
+            Config::parse(DEFAULT_CONFIG).unwrap(),
+            Store::open(&home.db()).unwrap(),
+            FakeMux::default(),
+            PathBuf::from("/opt/synto"),
+        );
+        Fixture {
+            _home: home_dir,
+            synto,
+        }
+    }
+
+    /// A Claude worker with an earlier transcript, idle between turns.
+    fn idle_claude_worker(synto: &Synto<FakeMux>) -> Worker {
+        let worker = synto.new_worker(req("r", "claude")).unwrap();
+        synto
+            .store
+            .set_session(worker.id, None, Some("/t/old.jsonl"))
+            .unwrap();
+        synto
+            .store
+            .set_status(worker.id, Status::Idle, None)
+            .unwrap();
+        synto.store.require_worker(worker.id).unwrap()
+    }
+
+    #[test]
+    fn refresh_now_restarts_in_a_fresh_session() {
+        let f = fixture();
+        let before = idle_claude_worker(&f.synto);
+        let after = f.synto.refresh("r", RefreshOptions { now: true }).unwrap();
+
+        assert_ne!(after.session_id, before.session_id);
+        assert_eq!(
+            after.transcript_path, None,
+            "the new session reports its own"
+        );
+        assert_eq!(after.refreshing_since, None, "the mark is cleared");
+        assert_eq!(after.status, Status::Starting);
+        assert!(
+            f.synto.mux.sent.borrow().is_empty(),
+            "--now skips the checkpoint"
+        );
+
+        let panes = f.synto.mux.panes.borrow();
+        assert_eq!(
+            panes.iter().map(|p| p.pane.as_str()).collect::<Vec<_>>(),
+            ["%1"],
+            "old pane killed, new one running"
+        );
+        let spawned = f.synto.mux.spawned.borrow();
+        let (_, _, command, env) = &spawned[1];
+        let new_session = after.session_id.as_deref().unwrap();
+        assert!(
+            command.contains(&format!("--session-id {new_session}")),
+            "{command}"
+        );
+        assert!(command.contains(REFRESH_PROMPT_FILE), "{command}");
+        let worker_dir = Path::new(&after.worker_dir);
+        let notes = notes_file(worker_dir);
+        assert!(env.contains(&("SYNTO_NOTES".to_owned(), path_string(&notes))));
+
+        let prompt = std::fs::read_to_string(worker_dir.join(REFRESH_PROMPT_FILE)).unwrap();
+        assert!(prompt.contains(&notes.display().to_string()), "{prompt}");
+        assert!(prompt.contains("/t/old.jsonl"), "{prompt}");
+        assert!(prompt.contains(PROMPT_FILE), "{prompt}");
+        let system = std::fs::read_to_string(worker_dir.join(SYSTEM_PROMPT_FILE)).unwrap();
+        assert!(system.contains(&notes.display().to_string()), "{system}");
+
+        assert_eq!(
+            f.synto.earlier_transcripts(after.id).unwrap(),
+            [PathBuf::from("/t/old.jsonl")]
+        );
+    }
+
+    #[test]
+    fn refresh_checkpoints_notes_before_restarting() {
+        let f = fixture_on_disk();
+        let worker = idle_claude_worker(&f.synto);
+        let db = f.synto.home.db();
+        // The worker's Stop hook, once synto has asked for the checkpoint.
+        let hook = std::thread::spawn(move || {
+            let store = Store::open(&db).unwrap();
+            while store
+                .events_of_kind(worker.id, "checkpoint")
+                .unwrap()
+                .is_empty()
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            store.record_event(worker.id, "hook", "stop", None).unwrap();
+        });
+
+        let after = f.synto.refresh("r", RefreshOptions::default()).unwrap();
+        hook.join().unwrap();
+
+        let sent = f.synto.mux.sent.borrow();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "%0", "checkpoint goes to the old pane");
+        assert!(sent[0].1.contains("notes.md"), "{}", sent[0].1);
+        assert_ne!(after.session_id, worker.session_id);
+        assert_eq!(f.synto.mux.spawned.borrow().len(), 2);
+    }
+
+    #[test]
+    fn refresh_gives_up_when_the_worker_stops() {
+        let f = fixture_on_disk();
+        let worker = idle_claude_worker(&f.synto);
+        f.synto
+            .store
+            .set_status(worker.id, Status::Running, None)
+            .unwrap();
+        let db = f.synto.home.db();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let store = Store::open(&db).unwrap();
+            store
+                .set_status(worker.id, Status::Exited, Some(0))
+                .unwrap();
+        });
+
+        let err = f.synto.refresh("r", RefreshOptions::default()).unwrap_err();
+        stopper.join().unwrap();
+        assert!(err.to_string().contains("stopped"), "{err}");
+        let after = f.synto.store.require_worker(worker.id).unwrap();
+        assert_eq!(
+            after.refreshing_since, None,
+            "the mark is cleared on failure"
+        );
+        assert_eq!(after.session_id, worker.session_id, "nothing restarted");
+        assert_eq!(
+            f.synto
+                .store
+                .events_of_kind(worker.id, "refresh-failed")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn refresh_needs_claude_and_no_refresh_in_progress() {
+        let f = fixture();
+        f.synto.new_worker(req("sh", "shell")).unwrap();
+        let err = f
+            .synto
+            .refresh("sh", RefreshOptions::default())
+            .unwrap_err();
+        assert!(err.to_string().contains("only Claude"), "{err}");
+
+        let worker = idle_claude_worker(&f.synto);
+        assert!(f.synto.store.claim_refresh(worker.id, 0).unwrap());
+        let err = f.synto.refresh("r", RefreshOptions::default()).unwrap_err();
+        assert!(err.to_string().contains("already being refreshed"), "{err}");
+        assert!(
+            f.synto
+                .store
+                .require_worker(worker.id)
+                .unwrap()
+                .refreshing_since
+                .is_some(),
+            "another refresher's mark is left alone"
+        );
+    }
+
+    #[test]
+    fn auto_refresh_is_opt_in_and_never_doubles_up() {
+        let f = fixture();
+        let worker = idle_claude_worker(&f.synto);
+        let mut config = crate::config::RefreshConfig::default();
+        let big = config.auto_tokens;
+        assert!(
+            !auto_refresh_due(&config, &worker, big, None),
+            "off by default"
+        );
+        config.auto = true;
+        assert!(auto_refresh_due(&config, &worker, big, None));
+        assert!(!auto_refresh_due(&config, &worker, big - 1, None));
+        let refreshing = Worker {
+            refreshing_since: Some(now_millis()),
+            ..worker.clone()
+        };
+        assert!(!auto_refresh_due(&config, &refreshing, big, None));
+        assert!(!auto_refresh_due(&config, &worker, big, Some(now_millis())));
+        assert!(auto_refresh_due(
+            &config,
+            &worker,
+            big,
+            Some(now_millis() - AUTO_RETRY_MS - 1)
+        ));
     }
 
     /// A request with an explicit handle, so tests can refer to it.

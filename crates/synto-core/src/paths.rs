@@ -62,6 +62,12 @@ pub fn slug(handle: &str) -> String {
 }
 
 /// Directory where a worker's agent writes deliverables.
+/// The worker's running notes: what a refresh carries into the fresh
+/// conversation.
+pub fn notes_file(worker_dir: &Path) -> PathBuf {
+    worker_dir.join("notes.md")
+}
+
 pub fn outputs_dir(worker_dir: &Path) -> PathBuf {
     worker_dir.join("outputs")
 }
