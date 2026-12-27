@@ -8,7 +8,6 @@
 mod tmux;
 
 use std::path::Path;
-use std::process::Command;
 
 pub use tmux::{MIN_TMUX_VERSION, STATUS_OPTION, Tmux};
 
@@ -60,16 +59,6 @@ pub struct PaneInfo {
     pub current_command: String,
 }
 
-/// How [`Mux::jump`] takes the user to a pane.
-#[derive(Debug)]
-pub enum Jump {
-    /// The caller's own client was switched to the pane.
-    Switched,
-    /// Run this in the caller's terminal: it shows the pane until the user
-    /// detaches, then returns.
-    Attach(Command),
-}
-
 pub trait Mux {
     fn spawn(&self, spec: &SpawnSpec<'_>) -> Result<PaneRef>;
     /// The window called `name` in synto's session, created running `command`
@@ -90,10 +79,4 @@ pub trait Mux {
     /// Pastes `text` into the pane and presses Enter.
     fn send_text(&self, pane: &PaneRef, text: &str) -> Result<()>;
     fn kill(&self, pane: &PaneRef) -> Result<()>;
-    /// Takes the user to the pane in a view of their own, so several
-    /// terminals can look at different panes at once. `status_line` puts
-    /// [`Mux::back_keys`] and the workers' summary in the view's status line.
-    fn jump(&self, pane: &PaneRef, status_line: bool) -> Result<Jump>;
-    /// The keys that leave a view [`Mux::jump`] opened, e.g. `Ctrl-b d`.
-    fn back_keys(&self) -> Option<String>;
 }

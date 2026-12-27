@@ -6,7 +6,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use synto_mux::{Mux, PaneInfo, PaneRef, SpawnSpec, Tmux};
-use synto_store::{Caps, HandleSpec, Location, NewWorker, Status, Store, Worker, now_millis};
+use synto_store::{
+    Caps, HandleSpec, Location, NewWorker, SessionInfo, Status, Store, Worker, now_millis,
+};
 
 use crate::agent::{LaunchContext, LaunchMode, agent_command, pane_command, reports_status};
 use crate::config::{AgentConfig, AgentKind, Config};
@@ -75,6 +77,21 @@ pub struct NewWorkerRequest {
     pub project: Option<String>,
     /// Parent worker, by id or handle.
     pub parent: Option<String>,
+    /// The synto session to add the worker to.
+    pub session: SessionChoice,
+}
+
+/// Which synto session a new worker joins.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum SessionChoice {
+    /// The parent's session; without a parent, the most recently active
+    /// session, or a new one if there is none.
+    #[default]
+    Auto,
+    /// A new session (a dashboard's first worker).
+    New,
+    /// This session, created if it doesn't exist yet.
+    Named(String),
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -155,6 +172,9 @@ impl<M: Mux> Synto<M> {
         if let Some(handle) = &req.handle {
             validate_handle(handle)?;
         }
+        if let SessionChoice::Named(name) = &req.session {
+            validate_session(name)?;
+        }
         let agent_name = req
             .agent
             .clone()
@@ -185,6 +205,19 @@ impl<M: Mux> Synto<M> {
             .or_else(|| repo.as_deref().map(dir_name));
         let session_id = (agent.kind == AgentKind::Claude && agent.session_id)
             .then(|| uuid::Uuid::new_v4().to_string());
+        // Children always join their parent's session, so a delegating
+        // worker's children show up in the dashboard it runs in.
+        let session = match (&parent, &req.session) {
+            (Some(parent), _) => Some(parent.session.clone()),
+            (None, SessionChoice::Named(name)) => Some(name.clone()),
+            (None, SessionChoice::New) => None,
+            (None, SessionChoice::Auto) => self
+                .store
+                .sessions()?
+                .into_iter()
+                .next()
+                .map(|session| session.name),
+        };
         let worker = self.store.insert_worker(&NewWorker {
             handle,
             title,
@@ -192,6 +225,7 @@ impl<M: Mux> Synto<M> {
             agent: agent_name,
             session_id,
             parent_id: parent.map(|p| p.id),
+            session,
             caps: Some(Caps {
                 max_running: self.config.limits.max_running,
                 max_children: self.config.limits.max_children,
@@ -465,6 +499,12 @@ impl<M: Mux> Synto<M> {
         Ok(self.store.list_workers()?)
     }
 
+    /// Reconciles, then returns every session, most recently active first.
+    pub fn sessions(&self) -> Result<Vec<SessionInfo>> {
+        self.reconcile()?;
+        Ok(self.store.sessions()?)
+    }
+
     /// Looks a worker up by numeric id or handle.
     pub fn worker(&self, key: &str) -> Result<Worker> {
         Ok(self.store.find(key)?)
@@ -493,12 +533,15 @@ impl<M: Mux> Synto<M> {
     /// Resumes every worker whose pane disappeared without the user stopping it
     /// (the tmux server died, e.g. a crash or reboot), oldest first. Workers
     /// stopped with `stop` stay stopped. Each result is paired with the worker's
-    /// handle so one failure doesn't hide the rest.
-    pub fn resume_lost(&self) -> Result<Vec<(String, Result<Worker>)>> {
+    /// handle so one failure doesn't hide the rest. `session` limits it to
+    /// one synto session.
+    pub fn resume_lost(&self, session: Option<&str>) -> Result<Vec<(String, Result<Worker>)>> {
         self.reconcile()?;
         let mut results = Vec::new();
         for worker in self.store.list_workers()? {
-            if worker.status != Status::Killed {
+            if worker.status != Status::Killed
+                || session.is_some_and(|session| session != worker.session)
+            {
                 continue;
             }
             let lost = self
@@ -1105,6 +1148,22 @@ pub fn default_title(prompt: &str) -> Option<String> {
     Some(title)
 }
 
+/// Session names are typed on the command line (`synto attach NAME`).
+fn validate_session(name: &str) -> Result<()> {
+    let valid = !name.is_empty()
+        && name.len() <= 32
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::Invalid(format!(
+            "invalid session name `{name}`: use letters, digits, `.`, `_` and `-` (max 32)"
+        )))
+    }
+}
+
 fn validate_handle(handle: &str) -> Result<()> {
     let valid = !handle.is_empty()
         && handle.len() <= 64
@@ -1150,7 +1209,7 @@ mod tests {
     use std::cell::RefCell;
     use std::process::Command;
 
-    use synto_mux::{Jump, MuxError};
+    use synto_mux::MuxError;
 
     use super::*;
     use crate::config::{DEFAULT_CONFIG, EditorConfig};
@@ -1240,14 +1299,6 @@ mod tests {
         fn kill(&self, pane: &PaneRef) -> synto_mux::Result<()> {
             self.panes.borrow_mut().retain(|p| p.window != pane.window);
             Ok(())
-        }
-
-        fn jump(&self, _pane: &PaneRef, _status_line: bool) -> synto_mux::Result<Jump> {
-            Ok(Jump::Switched)
-        }
-
-        fn back_keys(&self) -> Option<String> {
-            None
         }
     }
 
@@ -1611,6 +1662,35 @@ mod tests {
     }
 
     #[test]
+    fn workers_join_sessions_by_parent_choice_or_recency() {
+        let f = fixture();
+        let in_session = |handle: &str, session: SessionChoice| NewWorkerRequest {
+            session,
+            ..req(handle, "shell")
+        };
+        // Nothing yet: Auto starts session 0.
+        let a = f.synto.new_worker(req("a", "shell")).unwrap();
+        assert_eq!(a.session, "0");
+        let b = f
+            .synto
+            .new_worker(in_session("b", SessionChoice::New))
+            .unwrap();
+        assert_eq!(b.session, "1");
+        // Auto joins the most recently active session (1, just created).
+        assert_eq!(f.synto.new_worker(req("c", "shell")).unwrap().session, "1");
+        // A child joins its parent's session whatever it asks for.
+        let child = NewWorkerRequest {
+            parent: Some("a".to_owned()),
+            ..in_session("a-child", SessionChoice::New)
+        };
+        assert_eq!(f.synto.new_worker(child).unwrap().session, "0");
+        let named = in_session("d", SessionChoice::Named("work".to_owned()));
+        assert_eq!(f.synto.new_worker(named).unwrap().session, "work");
+        let bad = in_session("e", SessionChoice::Named("no spaces".to_owned()));
+        assert!(f.synto.new_worker(bad).is_err());
+    }
+
+    #[test]
     fn limits_depth_children_and_running() {
         let f = fixture();
         f.synto.new_worker(req("root", "shell")).unwrap();
@@ -1963,7 +2043,7 @@ mod tests {
                 .is_none()
         );
 
-        let resumed = f.synto.resume_lost().unwrap();
+        let resumed = f.synto.resume_lost(None).unwrap();
         let handles: Vec<_> = resumed.iter().map(|(handle, _)| handle.as_str()).collect();
         assert_eq!(
             handles,
@@ -1974,7 +2054,7 @@ mod tests {
         assert_eq!(worker.status, Status::Running);
         assert_eq!(worker.tmux_server.as_deref(), Some("server-1"));
         assert_eq!(f.synto.worker("stopped").unwrap().status, Status::Killed);
-        assert!(f.synto.resume_lost().unwrap().is_empty());
+        assert!(f.synto.resume_lost(None).unwrap().is_empty());
         assert_eq!(stopped.handle, "stopped");
     }
 

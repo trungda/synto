@@ -74,6 +74,8 @@ pub struct Worker {
     pub handle: String,
     /// Editable display name; `None` shows the handle.
     pub title: Option<String>,
+    /// The synto session the worker belongs to (see [`SessionInfo`]).
+    pub session: String,
     pub project: Option<String>,
     pub agent: String,
     /// Working directory the agent runs in (worktree or scratch dir).
@@ -131,6 +133,9 @@ pub struct NewWorker {
     pub agent: String,
     pub session_id: Option<String>,
     pub parent_id: Option<i64>,
+    /// The synto session to add the worker to; `None` starts a new one with
+    /// the lowest free number as its name, in the insert's transaction.
+    pub session: Option<String>,
     /// Caps checked in the same transaction as the insert, so concurrent
     /// inserts can't all see room for one more worker. `None` skips them.
     pub caps: Option<Caps>,
@@ -143,6 +148,18 @@ pub struct Caps {
     pub max_running: usize,
     /// Live children of the new worker's parent.
     pub max_children: usize,
+}
+
+/// A synto session: a group of workers one dashboard shows, like a tmux
+/// session. It exists while it has workers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub name: String,
+    pub workers: usize,
+    /// Workers believed alive (see [`Status::is_live`]).
+    pub live: usize,
+    /// Latest `updated_at` of its workers (Unix ms).
+    pub active_at: i64,
 }
 
 /// Where a worker runs.

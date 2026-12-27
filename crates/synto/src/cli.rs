@@ -5,8 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use synto_core::ops::{RefreshOptions, RemoveOptions, worker_from_env};
-use synto_core::{NewWorkerRequest, Synto, claude};
-use synto_mux::{Jump, Mux};
+use synto_core::{NewWorkerRequest, SessionChoice, Synto, claude};
 use synto_store::Status;
 
 use crate::view::{age, glyph, tree, worker_json};
@@ -43,12 +42,16 @@ pub struct NewArgs {
     /// Parent worker (default: `$SYNTO_WORKER`, i.e. the worker running this).
     #[arg(long, conflicts_with = "no_parent")]
     parent: Option<String>,
-    /// Don't attach to `$SYNTO_WORKER` as parent.
+    /// Don't make `$SYNTO_WORKER` the parent.
     #[arg(long)]
     no_parent: bool,
+    /// Session to add the worker to, created if new (default: the parent's,
+    /// else the most recently active one). A child always joins its parent's.
+    #[arg(long)]
+    session: Option<String>,
     /// Jump to the new worker's window.
     #[arg(long)]
-    attach: bool,
+    jump: bool,
 }
 
 pub fn new(synto: &Synto, args: NewArgs) -> anyhow::Result<()> {
@@ -72,18 +75,22 @@ pub fn new(synto: &Synto, args: NewArgs) -> anyhow::Result<()> {
         title: args.title,
         project: args.project,
         parent,
+        session: args
+            .session
+            .map_or(SessionChoice::Auto, SessionChoice::Named),
     })?;
     // stdout is just the handle, so callers can `t=$(synto new "...")`.
     println!("{}", worker.handle);
     eprintln!(
-        "started {} (#{}, {}) in {}",
+        "started {} (#{}, {}) in session {}, in {}",
         worker.name(),
         worker.id,
         worker.agent,
+        worker.session,
         worker.dir
     );
-    if args.attach {
-        attach(synto, &worker.handle)?;
+    if args.jump {
+        jump(synto, &worker.handle)?;
     }
     Ok(())
 }
@@ -122,8 +129,31 @@ pub fn pr_ls(synto: &Synto, worker: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn ls(synto: &Synto, json: bool) -> anyhow::Result<()> {
-    let workers = synto.workers()?;
+/// `synto attach`: the dashboard on an existing session.
+pub fn attach(synto: &Synto, session: Option<String>) -> anyhow::Result<()> {
+    let sessions = synto.sessions()?;
+    let found = match &session {
+        Some(name) => sessions.iter().find(|s| s.name == *name),
+        None => sessions.first(),
+    };
+    let Some(found) = found else {
+        let names: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
+        match session {
+            Some(name) if !names.is_empty() => {
+                bail!("no session `{name}`; sessions: {}", names.join(", "))
+            }
+            Some(name) => bail!("no session `{name}`; run `synto` to start one"),
+            None => bail!("no sessions yet; run `synto` to start one"),
+        }
+    };
+    crate::tui::launch(synto, Some(found.name.clone()), None)
+}
+
+pub fn ls(synto: &Synto, session: Option<&str>, json: bool) -> anyhow::Result<()> {
+    let mut workers = synto.workers()?;
+    if let Some(session) = session {
+        workers.retain(|worker| worker.session == session);
+    }
     if json {
         let all: Vec<_> = workers.iter().map(worker_json).collect();
         println!("{}", serde_json::to_string_pretty(&all)?);
@@ -133,7 +163,36 @@ pub fn ls(synto: &Synto, json: bool) -> anyhow::Result<()> {
         println!("no workers; run `synto` and press n, or `synto new \"<what to do>\"`");
         return Ok(());
     }
-    let rows: Vec<_> = tree(&workers)
+    // Most recently active session first, like `synto attach` picks.
+    let sessions = synto.store.sessions()?;
+    let mut first = true;
+    for info in &sessions {
+        let members: Vec<_> = workers
+            .iter()
+            .filter(|worker| worker.session == info.name)
+            .cloned()
+            .collect();
+        if members.is_empty() {
+            continue;
+        }
+        if !first {
+            println!();
+        }
+        first = false;
+        println!(
+            "session {} · {} worker{}, {} live",
+            info.name,
+            info.workers,
+            if info.workers == 1 { "" } else { "s" },
+            info.live
+        );
+        print_workers(&members);
+    }
+    Ok(())
+}
+
+fn print_workers(workers: &[synto_store::Worker]) {
+    let rows: Vec<_> = tree(workers)
         .into_iter()
         .map(|(depth, worker)| {
             [
@@ -152,7 +211,6 @@ pub fn ls(synto: &Synto, json: bool) -> anyhow::Result<()> {
         })
         .collect();
     print_table(&["#", "WORKER", "STATUS", "AGENT", "AGE", "TITLE"], &rows);
-    Ok(())
 }
 
 pub fn show(synto: &Synto, key: &str, json: bool) -> anyhow::Result<()> {
@@ -182,7 +240,7 @@ pub fn show(synto: &Synto, key: &str, json: bool) -> anyhow::Result<()> {
     }
     let field = |name: &str, value: Option<&str>| {
         if let Some(value) = value {
-            println!("{name:>10}  {value}");
+            println!("{name:>12}  {value}");
         }
     };
     field(
@@ -208,7 +266,8 @@ pub fn show(synto: &Synto, key: &str, json: bool) -> anyhow::Result<()> {
     field("dir", Some(&worker.dir));
     field("outputs", Some(&format!("{}/outputs", worker.worker_dir)));
     field("branch", worker.branch.as_deref());
-    field("session", worker.session_id.as_deref());
+    field("session", Some(&worker.session));
+    field("conversation", worker.session_id.as_deref());
     field("last tool", activity.last_tool.as_deref());
     if !subagents.is_empty() {
         println!("\nsub-agents:");
@@ -241,21 +300,15 @@ pub fn show(synto: &Synto, key: &str, json: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn attach(synto: &Synto, key: &str) -> anyhow::Result<()> {
+pub fn jump(synto: &Synto, key: &str) -> anyhow::Result<()> {
     let worker = synto.worker(key)?;
-    let pane = synto.pane(&worker)?.with_context(|| {
+    synto.pane(&worker)?.with_context(|| {
         format!(
             "worker `{}` has no open pane; try `synto resume {}`",
             worker.handle, worker.handle
         )
     })?;
-    if let Jump::Attach(mut command) = synto.mux.jump(&pane, synto.config.tmux.status_line)? {
-        let status = command.status()?;
-        if !status.success() {
-            bail!("tmux attach failed ({status})");
-        }
-    }
-    Ok(())
+    crate::tui::launch(synto, Some(worker.session.clone()), Some(&worker.handle))
 }
 
 pub fn send(synto: &Synto, key: &str, message: &str) -> anyhow::Result<()> {
@@ -272,11 +325,11 @@ pub fn stop(synto: &Synto, key: &str) -> anyhow::Result<()> {
     Ok(synto.stop(key)?)
 }
 
-pub fn resume(synto: &Synto, key: &str, then_attach: bool) -> anyhow::Result<()> {
+pub fn resume(synto: &Synto, key: &str, then_jump: bool) -> anyhow::Result<()> {
     let worker = synto.resume(key)?;
     println!("{} {}", worker.handle, worker.status);
-    if then_attach {
-        attach(synto, key)?;
+    if then_jump {
+        jump(synto, key)?;
     }
     Ok(())
 }
@@ -295,7 +348,7 @@ pub fn refresh(synto: &Synto, key: &str, now: bool) -> anyhow::Result<()> {
 }
 
 pub fn resume_lost(synto: &Synto) -> anyhow::Result<()> {
-    let results = synto.resume_lost()?;
+    let results = synto.resume_lost(None)?;
     if results.is_empty() {
         println!("no lost workers");
     }

@@ -144,6 +144,17 @@ g_id=$("$S" show g --json | python3 -I -c "import json,sys; print(json.load(sys.
 child=$(SYNTO_WORKER=$g_id "$S" new "child work" --agent shell 2>/dev/null)
 "$S" show "$child" --json | grep -q "\"parent\": $g_id" || fail "parent not inferred"
 
+echo "== sessions: named, children follow their parent, attach checks the name"
+session_of() { "$S" show "$1" --json | python3 -I -c "import json,sys; print(json.load(sys.stdin)['session'])"; }
+"$S" new "side job" --handle side --agent shell --no-parent --session side >/dev/null 2>&1
+[ "$(session_of side)" = side ] || fail "--session not used"
+kid=$(SYNTO_WORKER=side "$S" new "side kid" --agent shell --session other 2>/dev/null)
+[ "$(session_of "$kid")" = side ] || fail "child left its parent's session"
+"$S" ls --session side | grep -q "session side · 2 workers" || fail "ls --session: $("$S" ls --session side)"
+"$S" ls | grep -q "^session 0 " || fail "ls lacks session 0: $("$S" ls)"
+out=$("$S" attach nosuch 2>&1) && fail "attach to a missing session should fail"
+echo "$out" | grep -q "no session \`nosuch\`; sessions:" || fail "attach error: $out"
+
 echo "== missing tmux gives an install hint"
 out=$(PATH=/nonexistent "$S" ls 2>&1) && fail "should fail without tmux"
 echo "$out" | grep -q "Install it with" || fail "no install hint: $out"

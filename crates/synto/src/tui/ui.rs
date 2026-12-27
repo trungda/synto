@@ -62,7 +62,14 @@ fn status_style(status: Status) -> Style {
 
 fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App<'_>) {
     let count = |status| app.workers.iter().filter(|t| t.status == status).count();
-    let mut spans = vec![" synto ".bold().reversed(), Span::raw("  ")];
+    let session = match &app.session {
+        Some(name) => format!("session {name}"),
+        None => "new session".to_owned(),
+    };
+    let mut spans = vec![
+        " synto ".bold().reversed(),
+        Span::styled(format!(" {session}  "), Style::new().dark_gray()),
+    ];
     for status in [
         Status::Running,
         Status::Waiting,
@@ -151,18 +158,30 @@ fn draw_list(frame: &mut Frame<'_>, area: Rect, app: &App<'_>) {
     frame.render_stateful_widget(list, area, &mut state);
     if empty {
         let inner = area.inner(ratatui::layout::Margin::new(2, 1));
+        let mut text = format!(
+            "No workers yet.\n\n\
+             Press n, type what an agent should do, press enter.\n\
+             It gets its own git worktree and its own tmux window.\n\n\
+             enter jumps into a worker; {} comes back.\n\
+             Agents keep running when you quit or close the terminal;\n\
+             `synto attach` reopens the session.\n\n\
+             ? lists every key.",
+            app.back_keys
+        );
+        if !app.others.is_empty() {
+            text.push_str("\n\nEarlier sessions (quit, then `synto attach NAME`):");
+            for session in &app.others {
+                text.push_str(&format!(
+                    "\n  {} · {} worker{}, {} live",
+                    session.name,
+                    session.workers,
+                    if session.workers == 1 { "" } else { "s" },
+                    session.live
+                ));
+            }
+        }
         frame.render_widget(
-            Paragraph::new(format!(
-                "No workers yet.\n\n\
-                 Press n, type what an agent should do, press enter.\n\
-                 It gets its own git worktree and its own tmux window.\n\n\
-                 enter jumps into a worker; {} comes back.\n\
-                 Agents keep running when you quit or close the terminal.\n\n\
-                 ? lists every key.",
-                app.back_keys
-            ))
-            .wrap(Wrap { trim: false })
-            .dark_gray(),
+            Paragraph::new(text).wrap(Wrap { trim: false }).dark_gray(),
             inner,
         );
     }
@@ -522,7 +541,7 @@ e       rename the worker (display name only)
 r       refresh a live Claude worker: it updates its notes, then continues in a
         fresh conversation primed with them (⚠ marks heavy conversations);
         on a stopped worker, resume its conversation in a new pane
-R       resume every worker lost when tmux went away (crash, reboot)
+R       resume this session's workers lost when tmux went away (crash, reboot)
 x       stop: kill the pane, keep dir / worktree / history
 d       diff of the worker's worktree since it started
 D       remove: pane, worktree, worker dir and history (branch kept)
@@ -540,9 +559,10 @@ transcript); other agents show running until they exit (the screen line shows wh
 
 Inside a worker's window, tmux's status line shows who needs you and the
 key back here ([tmux] status_line in config.toml). Every `synto` is its own
-dashboard over the same workers.
+dashboard; several can show the same session.
 
-CLI: synto new/ls/show/send/stop/resume/refresh/rm/path/wait/diff — see synto --help"
+Sessions: `synto` starts a new one, `synto attach [NAME]` reopens one, `synto ls` lists them.
+CLI: synto new/ls/show/jump/send/stop/resume/refresh/rm/path/wait/diff — see synto --help"
     );
     frame.render_widget(
         Paragraph::new(text).block(

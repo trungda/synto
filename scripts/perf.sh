@@ -1,5 +1,5 @@
 #!/bin/sh
-# Dashboard performance: runs `synto tui` with SYNTO_TRACE=1 against N fake
+# Dashboard performance: runs the dashboard with SYNTO_TRACE=1 against N fake
 # Claude workers (each with a synthetic transcript of MB megabytes, the first
 # with 20 sub-agents) on a private tmux server, then summarizes trace.log.
 #
@@ -87,11 +87,11 @@ while [ $i -le "$WORKERS" ]; do
     i=$((i + 1))
 done
 
-# `synto new` started the dashboard as synto's `dash` window; restart it with
-# tracing on.
-DASH="=synto:dash"
-tmux -L "$SOCKET" resize-window -t "$DASH" -x 200 -y 50
-tmux -L "$SOCKET" respawn-pane -k -t "$DASH" "SYNTO_TRACE=1 SYNTO_HOME=$SYNTO_HOME $S tui"
+# The dashboard, traced, on the workers' session (the only one), in a tmux
+# session of its own on the same server, as `synto attach` would start it.
+DASH="=perf-dash:"
+tmux -L "$SOCKET" new-session -d -s perf-dash -x 200 -y 50 \
+    "SYNTO_TRACE=1 SYNTO_HOME=$SYNTO_HOME $S dashboard --tmux perf-dash --session 0"
 if [ "${PERF_ATTACH:-0}" = 1 ]; then
     script -qfc "stty cols 200 rows 50; tmux -L $SOCKET attach -t $DASH" /dev/null >/dev/null 2>&1 &
 fi

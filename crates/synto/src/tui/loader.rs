@@ -17,12 +17,13 @@ use synto_core::Synto;
 use synto_core::claude::{Activity, SessionStats, Subagent, TranscriptReader};
 use synto_core::pr::PrRef;
 use synto_core::worktree::{self, Changes};
-use synto_mux::Mux;
+use synto_mux::{Mux, PaneRef};
 use synto_store::{Event as WorkerEvent, Pr, Status, Worker};
 
 use super::Repo;
 use super::prs::{Job, PrWatcher};
 use crate::trace::Trace;
+use crate::view::status_text;
 
 /// How often the database is checked for changes.
 const TICK: Duration = Duration::from_millis(20);
@@ -64,6 +65,12 @@ enum Request {
     Select(Option<i64>),
     /// Something changed (the user acted): reload everything now.
     Refresh,
+    /// The dashboard's session changed (its first worker started, or its
+    /// last one was removed).
+    Session(Option<String>),
+    /// Show this pane in the dashboard's tmux session. Only the loader links
+    /// windows there, so two links of one window never race.
+    Show(PaneRef),
 }
 
 /// What the loader sends the UI: each is sent only when it changed.
@@ -101,12 +108,16 @@ pub struct Loader {
 
 impl Loader {
     /// Starts loading with `synto`, a handle of its own (see
-    /// [`Synto::reopen`]).
-    pub fn start(synto: Synto) -> Self {
+    /// [`Synto::reopen`]), for a dashboard on `session`.
+    pub fn start(synto: Synto, session: Option<String>, dashboard: String) -> Self {
         let (requests, request_rx) = mpsc::channel();
         let (update_tx, updates) = mpsc::channel();
-        thread::spawn(move || State::new(synto, update_tx).run(&request_rx));
+        thread::spawn(move || State::new(synto, session, dashboard, update_tx).run(&request_rx));
         Loader { requests, updates }
+    }
+
+    pub fn set_session(&self, session: Option<String>) {
+        let _ = self.requests.send(Request::Session(session));
     }
 
     pub fn select(&self, id: Option<i64>) {
@@ -115,6 +126,11 @@ impl Loader {
 
     pub fn refresh(&self) {
         let _ = self.requests.send(Request::Refresh);
+    }
+
+    /// Takes the dashboard's terminal to `pane` (enter, `s`, `synto jump`).
+    pub fn show(&self, pane: PaneRef) {
+        let _ = self.requests.send(Request::Show(pane));
     }
 
     /// The next pending update, without waiting.
@@ -164,6 +180,12 @@ struct State {
     recorded_prs: HashMap<i64, Vec<PrRef>>,
     pr_watcher: PrWatcher,
     workers: Vec<Worker>,
+    /// The dashboard's synto session, whose summary its status line shows.
+    session: Option<String>,
+    /// The tmux session the dashboard runs in.
+    dashboard: String,
+    /// The windows last linked into and out of `dashboard`.
+    links: Option<(Vec<String>, Vec<String>)>,
     stats: HashMap<i64, SessionStats>,
     prs: HashMap<i64, Vec<Pr>>,
     git: HashMap<i64, Changes>,
@@ -185,7 +207,12 @@ struct State {
 }
 
 impl State {
-    fn new(synto: Synto, updates: Sender<Update>) -> Self {
+    fn new(
+        synto: Synto,
+        session: Option<String>,
+        dashboard: String,
+        updates: Sender<Update>,
+    ) -> Self {
         let trace = Trace::new(synto.home.root());
         let own_pane = std::env::var("TMUX_PANE")
             .ok()
@@ -206,6 +233,9 @@ impl State {
             recorded_prs: HashMap::new(),
             pr_watcher: PrWatcher::start(),
             workers: Vec::new(),
+            session,
+            dashboard,
+            links: None,
             stats: HashMap::new(),
             prs: HashMap::new(),
             git: HashMap::new(),
@@ -246,6 +276,16 @@ impl State {
                 }
             }
             Request::Refresh => self.forced = true,
+            Request::Session(session) => {
+                self.session = session;
+                self.forced = true;
+            }
+            Request::Show(pane) => {
+                if let Err(err) = self.synto.mux.show(&self.dashboard, &pane) {
+                    self.last_error = None;
+                    self.error(format!("jump: {err}"));
+                }
+            }
         }
     }
 
@@ -267,6 +307,8 @@ impl State {
                 sent &= self.setup_tmux();
             }
             if reconcile {
+                // tmux may have changed under us (a window unlinked by hand).
+                self.links = None;
                 self.clock.reconciled = Some(Instant::now());
                 match self.synto.reconcile_panes() {
                     Ok(_) => {
@@ -288,6 +330,7 @@ impl State {
                 Ok(_) => {}
                 Err(err) => sent &= self.error(format!("refresh: {err}")),
             }
+            self.update_links();
             self.update_status_line();
             self.trace.mark("workers");
         }
@@ -340,9 +383,13 @@ impl State {
     }
 
     /// Learns the keys back to the dashboard, and starts keeping the
-    /// summary views show in their status line current.
+    /// summary its tmux session shows in its status line current.
     fn setup_tmux(&mut self) -> bool {
-        let Some(keys) = self.synto.mux.back_keys() else {
+        let Some(keys) = self
+            .own_pane
+            .as_ref()
+            .and_then(|own| self.synto.mux.back_keys(own))
+        else {
             return true;
         };
         self.back_keys = Some(keys.clone());
@@ -353,14 +400,50 @@ impl State {
         self.send(Update::BackKeys(keys))
     }
 
-    /// Sets the summary in synto's session and its views when it changed.
+    /// Links this session's live workers into the dashboard's tmux session,
+    /// next to the dashboard, and other sessions' out (e.g. after `synto
+    /// attach` of a session whose last worker then ended).
+    fn update_links(&mut self) {
+        let mut links = (Vec::new(), Vec::new());
+        for worker in &self.workers {
+            let Some(window) = worker
+                .tmux_window
+                .clone()
+                .filter(|_| worker.status.is_live())
+            else {
+                continue;
+            };
+            if self.session.as_deref() == Some(worker.session.as_str()) {
+                links.0.push(window);
+            } else {
+                links.1.push(window);
+            }
+        }
+        if self.links.as_ref() == Some(&links) {
+            return;
+        }
+        // Fails only if the dashboard's tmux session is gone, which ends
+        // the dashboard anyway.
+        let _ = self
+            .synto
+            .mux
+            .link_windows(&self.dashboard, &links.0, &links.1);
+        self.links = Some(links);
+    }
+
+    /// Sets the summary in the dashboard's tmux session when it changed.
     fn update_status_line(&mut self) {
         let Some(current) = &self.status_line else {
             return;
         };
-        let statuses: Vec<Status> = self.workers.iter().map(|worker| worker.status).collect();
+        let statuses: Vec<Status> = self
+            .workers
+            .iter()
+            .filter(|worker| self.session.as_deref() == Some(worker.session.as_str()))
+            .map(|worker| worker.status)
+            .collect();
         let text = status_text(&statuses);
-        if *current != text && self.synto.mux.set_status(&text).is_ok() {
+        if *current != text && self.synto.mux.set_status(&self.dashboard, &text).is_ok() {
             self.status_line = Some(text);
         }
     }
@@ -661,55 +744,5 @@ impl State {
             });
         }
         repos
-    }
-}
-
-/// The summary that starts a view's status line, before the key back:
-/// `◉ 2 need you · ● 3 running · ○ 1 idle │ `, in tmux style markup. Empty
-/// when nothing is live.
-fn status_text(statuses: &[Status]) -> String {
-    let count = |wanted: &[Status]| {
-        statuses
-            .iter()
-            .filter(|status| wanted.contains(status))
-            .count()
-    };
-    let mut parts = Vec::new();
-    let waiting = count(&[Status::Waiting]);
-    if waiting > 0 {
-        parts.push(format!("#[fg=yellow,bold]◉ {waiting} need you#[default]"));
-    }
-    let running = count(&[Status::Running, Status::Starting]);
-    if running > 0 {
-        parts.push(format!("● {running} running"));
-    }
-    let idle = count(&[Status::Idle]);
-    if idle > 0 {
-        parts.push(format!("○ {idle} idle"));
-    }
-    if parts.is_empty() {
-        return String::new();
-    }
-    format!("{} │ ", parts.join(" · "))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn status_text_counts_what_needs_attention() {
-        let statuses = [
-            Status::Waiting,
-            Status::Running,
-            Status::Starting,
-            Status::Idle,
-            Status::Exited,
-        ];
-        assert_eq!(
-            status_text(&statuses),
-            "#[fg=yellow,bold]◉ 1 need you#[default] · ● 2 running · ○ 1 idle │ "
-        );
-        assert_eq!(status_text(&[Status::Exited]), "");
     }
 }

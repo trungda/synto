@@ -35,6 +35,12 @@ make fmt                # cargo +nightly fmt --all + dprint fmt
 - Workers have three identities: `id` (SQLite integer, AUTOINCREMENT, carried in `SYNTO_WORKER`),
   `handle` (generated from the prompt, never changes; names directories, branches and tmux
   windows) and `title` (editable display name). Never key anything outside SQLite on the title.
+- Workers belong to a synto `session` (a column, like a tmux session): `synto` opens a dashboard on
+  a new one, `synto attach` an earlier one. A session exists exactly while it has workers;
+  children always join their parent's. Not to be confused with `session_id`, the agent's
+  conversation. All workers' windows live in one tmux session nobody attaches to; each dashboard
+  is a tmux session of its own (dashboard in window 0) that its loader links its workers' windows
+  into.
 - synto has one user: make breaking changes freely, with no migrations or compatibility shims.
   The schema lives in `synto-store/src/schema.rs`; when it changes, bump `SCHEMA_VERSION`, and
   synto refuses older databases (delete `~/.synto/synto.db*` to start over).

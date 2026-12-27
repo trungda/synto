@@ -13,4 +13,4 @@ pub mod shell;
 pub mod worktree;
 
 pub use error::{Error, Result};
-pub use ops::{NewWorkerRequest, Synto};
+pub use ops::{NewWorkerRequest, SessionChoice, Synto};

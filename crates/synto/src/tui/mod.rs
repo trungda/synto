@@ -21,10 +21,11 @@ use ratatui::crossterm::execute;
 use synto_core::claude::{Activity, SessionStats, Subagent, Usage};
 use synto_core::config::AgentKind;
 use synto_core::ops::{Opened, RemoveOptions};
+use synto_core::shell::quote;
 use synto_core::worktree::Changes;
-use synto_core::{NewWorkerRequest, Synto};
-use synto_mux::{Jump, Mux, PaneRef};
-use synto_store::{Event as WorkerEvent, Pr, Worker};
+use synto_core::{NewWorkerRequest, SessionChoice, Synto};
+use synto_mux::PaneRef;
+use synto_store::{Event as WorkerEvent, Pr, SessionInfo, Worker};
 
 use self::input::Input;
 use self::loader::{DetailData, Loader, Update};
@@ -38,21 +39,87 @@ const REDRAW: Duration = Duration::from_secs(1);
 /// Lines one wheel notch scrolls the screen pane.
 const WHEEL_LINES: usize = 3;
 
-/// `synto` with no arguments: runs the dashboard in the current terminal.
-/// Every `synto` is its own dashboard over the same workers.
-pub fn run(synto: &Synto) -> anyhow::Result<()> {
+/// Opens a dashboard on `session` (`synto attach`) or, with `None`, on a new
+/// session that exists once its first worker starts (`synto`), and takes
+/// this terminal there, showing worker `jump` if given.
+///
+/// Each dashboard is a tmux session of its own: the dashboard runs in its
+/// first window, and its workers' windows are linked in next to it.
+pub fn launch(synto: &Synto, session: Option<String>, jump: Option<&str>) -> anyhow::Result<()> {
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let dir = std::env::current_dir()?;
+    let command = |name: &str| {
+        let mut line = format!(
+            "SYNTO_HOME={} {} dashboard --tmux {}",
+            quote(&synto.home.root().to_string_lossy()),
+            quote(&exe.to_string_lossy()),
+            quote(name)
+        );
+        if let Some(session) = &session {
+            line.push_str(&format!(" --session {}", quote(session)));
+        }
+        if let Some(worker) = jump {
+            line.push_str(&format!(" --jump {}", quote(worker)));
+        }
+        // However the dashboard ends, its session goes with it; the workers'
+        // windows live on in synto's session. A client that switched here
+        // from inside tmux goes back to its own session first (otherwise
+        // tmux detaches it).
+        line.push_str(&format!(
+            "; tmux switch-client -l 2>/dev/null; tmux kill-session -t {}",
+            quote(&format!("={name}:"))
+        ));
+        line
+    };
+    let mux = &synto.mux;
+    let name = mux.new_dashboard(&dir, command, synto.config.tmux.status_line)?;
+    let attach = match mux.enter_dashboard(&name) {
+        Ok(attach) => attach,
+        Err(err) => {
+            let _ = mux.close_dashboard(&name);
+            return Err(err.into());
+        }
+    };
+    if let Some(mut attach) = attach {
+        let status = attach.status()?;
+        if !status.success() {
+            let _ = mux.close_dashboard(&name);
+            anyhow::bail!("tmux attach failed ({status})");
+        }
+    }
+    Ok(())
+}
+
+/// `synto dashboard`: runs the dashboard in the current terminal, which is
+/// the first window of tmux session `dashboard` ([`launch`]), then shows
+/// worker `jump` if given.
+pub fn run(
+    synto: &Synto,
+    session: Option<String>,
+    dashboard: String,
+    jump: Option<String>,
+) -> anyhow::Result<()> {
     let mut terminal = ratatui::init();
     let _ = execute!(stdout(), EnableBracketedPaste, EnableMouseCapture);
-    let result = event_loop(synto, &mut terminal);
+    let result = event_loop(synto, session, dashboard, jump, &mut terminal);
     let _ = execute!(stdout(), DisableBracketedPaste, DisableMouseCapture);
     ratatui::restore();
     result
 }
 
-fn event_loop(synto: &Synto, terminal: &mut DefaultTerminal) -> anyhow::Result<()> {
+fn event_loop(
+    synto: &Synto,
+    session: Option<String>,
+    dashboard: String,
+    jump: Option<String>,
+    terminal: &mut DefaultTerminal,
+) -> anyhow::Result<()> {
     let mut startup = Trace::new(synto.home.root());
     startup.begin();
-    let mut app = App::new(synto)?;
+    let mut app = App::new(synto, session, dashboard)?;
+    if let Some(key) = jump {
+        app.jump(&key);
+    }
     startup.mark("open");
     terminal.draw(|frame| ui::draw(frame, &mut app))?;
     startup.mark("first-frame");
@@ -73,7 +140,7 @@ fn event_loop(synto: &Synto, terminal: &mut DefaultTerminal) -> anyhow::Result<(
             // Handle everything already queued before drawing again, so fast
             // typing and pastes never wait on a redraw per key.
             loop {
-                if handle_event(synto, terminal, &mut app, event::read()?)? {
+                if handle_event(&mut app, event::read()?) {
                     return Ok(());
                 }
                 app.needs_draw = true;
@@ -90,12 +157,7 @@ fn event_loop(synto: &Synto, terminal: &mut DefaultTerminal) -> anyhow::Result<(
 }
 
 /// Applies one terminal event; `true` means quit.
-fn handle_event(
-    synto: &Synto,
-    terminal: &mut DefaultTerminal,
-    app: &mut App<'_>,
-    event: Event,
-) -> anyhow::Result<bool> {
+fn handle_event(app: &mut App<'_>, event: Event) -> bool {
     let action = match event {
         Event::Key(key) if key.kind == KeyEventKind::Press => app.on_key(key),
         Event::Paste(text) => {
@@ -110,29 +172,10 @@ fn handle_event(
     };
     match action {
         Action::None => {}
-        Action::Quit => return Ok(true),
-        Action::Attach(pane) => match synto.mux.jump(&pane, synto.config.tmux.status_line) {
-            Ok(Jump::Switched) => {}
-            Ok(Jump::Attach(mut command)) => {
-                // Hand the terminal to tmux until the user detaches, then
-                // come back to the dashboard.
-                let _ = execute!(stdout(), DisableBracketedPaste, DisableMouseCapture);
-                ratatui::restore();
-                let status = command.status();
-                *terminal = ratatui::init();
-                let _ = execute!(stdout(), EnableBracketedPaste, EnableMouseCapture);
-                match status {
-                    Ok(status) if !status.success() => {
-                        app.error(format!("tmux attach failed ({status})"))
-                    }
-                    Ok(_) => {}
-                    Err(err) => app.error(format!("tmux attach: {err}")),
-                }
-            }
-            Err(err) => app.error(format!("jump: {err}")),
-        },
+        Action::Quit => return true,
+        Action::Attach(pane) => app.loader.show(pane),
     }
-    Ok(false)
+    false
 }
 
 pub enum Action {
@@ -212,7 +255,12 @@ pub struct Detail {
 
 pub struct App<'a> {
     pub synto: &'a Synto,
+    /// The synto session shown; `None` until a new one's first worker starts.
+    pub session: Option<String>,
+    /// The session's workers.
     pub workers: Vec<Worker>,
+    /// The other sessions, most recently active first.
+    pub others: Vec<SessionInfo>,
     /// Visible rows in tree order: (depth, index into `workers`).
     pub rows: Vec<(usize, usize)>,
     pub selected: usize,
@@ -238,10 +286,13 @@ pub struct App<'a> {
 }
 
 impl<'a> App<'a> {
-    fn new(synto: &'a Synto) -> anyhow::Result<Self> {
+    fn new(synto: &'a Synto, session: Option<String>, dashboard: String) -> anyhow::Result<Self> {
+        let loader = Loader::start(synto.reopen()?, session.clone(), dashboard);
         let mut app = App {
             synto,
+            session,
             workers: Vec::new(),
+            others: Vec::new(),
             rows: Vec::new(),
             selected: 0,
             hide_finished: false,
@@ -251,8 +302,8 @@ impl<'a> App<'a> {
             stats: HashMap::new(),
             prs: HashMap::new(),
             git: HashMap::new(),
-            back_keys: "your tmux prefix, then d (L inside tmux)".to_owned(),
-            loader: Loader::start(synto.reopen()?),
+            back_keys: "your tmux prefix, then the dashboard's window number".to_owned(),
+            loader,
             told_selection: None,
             needs_draw: true,
             trace: Trace::new(synto.home.root()),
@@ -262,6 +313,19 @@ impl<'a> App<'a> {
         app.reload();
         app.sync_selection();
         Ok(app)
+    }
+
+    /// Selects worker `key` and shows its window (`synto jump`).
+    fn jump(&mut self, key: &str) {
+        let pane = self.synto.worker(key).and_then(|worker| {
+            self.select_id(worker.id);
+            self.synto.pane(&worker)
+        });
+        match pane {
+            Ok(Some(pane)) => self.loader.show(pane),
+            Ok(None) => self.error(format!("`{key}` has no open pane")),
+            Err(err) => self.error(format!("jump: {err}")),
+        }
     }
 
     pub fn selected_worker(&self) -> Option<&Worker> {
@@ -299,10 +363,22 @@ impl<'a> App<'a> {
         }
     }
 
-    /// Replaces the worker list, keeping the same worker selected.
-    fn set_workers(&mut self, workers: Vec<Worker>) {
+    /// Takes every session's workers: keeps this session's, keeping the same
+    /// worker selected, and summarizes the others.
+    fn set_workers(&mut self, all: Vec<Worker>) {
         let selected_id = self.selected_worker().map(|t| t.id);
-        self.workers = workers;
+        let (mine, others): (Vec<Worker>, Vec<Worker>) = all
+            .into_iter()
+            .partition(|worker| self.session.as_deref() == Some(worker.session.as_str()));
+        if mine.is_empty() && self.session.is_some() {
+            // The session ended with its last worker; the next worker starts
+            // a new one, so it can't join another dashboard's session that
+            // reused the name.
+            self.session = None;
+            self.loader.set_session(None);
+        }
+        self.others = summarize_sessions(&others);
+        self.workers = mine;
         self.rebuild_rows();
         if let Some(id) = selected_id {
             self.select_id(id);
@@ -378,8 +454,10 @@ impl<'a> App<'a> {
     /// Usage summed over every worker, finished ones included.
     pub fn total_usage(&self) -> Usage {
         let mut total = Usage::default();
-        for stats in self.stats.values() {
-            total += stats.usage;
+        for worker in &self.workers {
+            if let Some(stats) = self.stats.get(&worker.id) {
+                total += stats.usage;
+            }
         }
         total
     }
@@ -512,7 +590,11 @@ impl<'a> App<'a> {
                 self.scroll_screen(-(self.screen_page() as isize / 2))
             }
             KeyCode::Char('R') => {
-                match self.synto.resume_lost() {
+                let Some(session) = self.session.clone() else {
+                    self.info("no lost workers to resume");
+                    return Action::None;
+                };
+                match self.synto.resume_lost(Some(&session)) {
                     Ok(results) if results.is_empty() => self.info("no lost workers to resume"),
                     Ok(results) => {
                         let failed: Vec<String> = results
@@ -713,8 +795,16 @@ impl<'a> App<'a> {
             prompt: (!prompt.trim().is_empty()).then(|| prompt.clone()),
             agent: (!agent.is_empty()).then(|| agent.to_owned()),
             repo: (!repo.is_empty()).then(|| expand_path(repo, &cwd)),
+            session: match &self.session {
+                Some(session) => SessionChoice::Named(session.clone()),
+                None => SessionChoice::New,
+            },
             ..Default::default()
         })?;
+        if self.session.is_none() {
+            self.session = Some(worker.session.clone());
+            self.loader.set_session(self.session.clone());
+        }
         self.info(format!("started `{}` in {}", worker.name(), worker.dir));
         self.reload();
         self.select_id(worker.id);
@@ -757,6 +847,30 @@ impl<'a> App<'a> {
 /// The git repository this dashboard was started in, if any.
 fn launch_repo() -> Option<PathBuf> {
     synto_core::worktree::repo_root(&std::env::current_dir().ok()?).ok()
+}
+
+/// Sessions of `workers`, most recently active first.
+fn summarize_sessions(workers: &[Worker]) -> Vec<SessionInfo> {
+    let mut sessions: Vec<SessionInfo> = Vec::new();
+    for worker in workers {
+        let info = match sessions.iter_mut().find(|s| s.name == worker.session) {
+            Some(info) => info,
+            None => {
+                sessions.push(SessionInfo {
+                    name: worker.session.clone(),
+                    workers: 0,
+                    live: 0,
+                    active_at: 0,
+                });
+                sessions.last_mut().expect("just pushed")
+            }
+        };
+        info.workers += 1;
+        info.live += usize::from(worker.status.is_live());
+        info.active_at = info.active_at.max(worker.updated_at);
+    }
+    sessions.sort_by_key(|session| std::cmp::Reverse(session.active_at));
+    sessions
 }
 
 fn expand_path(path: &str, cwd: &Path) -> PathBuf {
