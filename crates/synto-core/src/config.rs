@@ -19,6 +19,9 @@ default_agent = "claude"
 session = "synto"
 # `tmux -L <socket>`; leave unset to use your normal tmux server.
 # socket = "synto"
+# Show worker statuses and the key back to the dashboard in this session's
+# status line (this session only; your other tmux sessions are untouched).
+status_line = true
 
 [editor]
 # What `o` in the dashboard opens a worker's repo with; the directory is appended.
@@ -131,6 +134,10 @@ pub struct TmuxConfig {
     #[serde(default = "default_session")]
     pub session: String,
     pub socket: Option<String>,
+    /// Put worker statuses and the way back to the dashboard in the session's
+    /// tmux status line.
+    #[serde(default = "default_true")]
+    pub status_line: bool,
 }
 
 impl Default for TmuxConfig {
@@ -138,6 +145,7 @@ impl Default for TmuxConfig {
         TmuxConfig {
             session: default_session(),
             socket: None,
+            status_line: true,
         }
     }
 }
@@ -277,6 +285,10 @@ impl Config {
 
 fn default_agent() -> String {
     "claude".to_owned()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_session() -> String {
