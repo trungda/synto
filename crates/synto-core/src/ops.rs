@@ -647,6 +647,12 @@ impl<M: Mux> Synto<M> {
         let worker_dir = PathBuf::from(&worker.worker_dir);
         let outputs = outputs_dir(&worker_dir);
         let settings = worker_dir.join(CLAUDE_SETTINGS_FILE);
+        // Rewritten too, so a resumed worker gets synto's current
+        // instructions.
+        let system_prompt_file = write_file(
+            &worker_dir.join(SYSTEM_PROMPT_FILE),
+            &system_prompt(&worker.handle, &outputs, &notes_file(&worker_dir)),
+        )?;
         if agent.kind == AgentKind::Claude {
             // Rewrite in case the synto binary moved since the worker started.
             self.write_claude_settings(
@@ -661,7 +667,7 @@ impl<M: Mux> Synto<M> {
             worker_dir: &worker_dir,
             outputs_dir: &outputs,
             prompt_file: None,
-            system_prompt_file: None,
+            system_prompt_file: Some(&system_prompt_file),
             settings_file: (agent.kind == AgentKind::Claude).then_some(settings.as_path()),
             session_id: worker.session_id.as_deref(),
             synto_exe: &self.exe,
@@ -1786,6 +1792,10 @@ mod tests {
         f.synto.resume("c").unwrap();
         let exclude = std::fs::read_to_string(repo.path().join(".git/info/exclude")).unwrap();
         assert_eq!(exclude.matches(CLAUDE_LOCAL_SETTINGS_FILE).count(), 1);
+        // ...and the resumed conversation gets synto's instructions again.
+        let resumed = f.synto.mux.spawned.borrow().last().unwrap().2.clone();
+        assert!(resumed.contains("--resume"), "{resumed}");
+        assert!(resumed.contains("--append-system-prompt"), "{resumed}");
 
         f.synto.stop("c").unwrap();
         f.synto.remove("c", RemoveOptions::default()).unwrap();

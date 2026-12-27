@@ -122,6 +122,7 @@ expect c killed
 "$S" resume c >/dev/null
 expect c waiting
 grep -q -- '--resume' "$SYNTO_HOME/workers/c/outputs/args.txt" || fail "resume didn't pass --resume"
+grep -q -- "--append-system-prompt" "$SYNTO_HOME/workers/c/outputs/args.txt" || fail "resume dropped synto's system prompt"
 
 echo "== auto-refresh: a heavy worker checkpoints its notes and restarts fresh"
 "$S" new --handle hv --agent heavy --no-parent "long research" >/dev/null 2>&1
