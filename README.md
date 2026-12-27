@@ -1,13 +1,33 @@
 # synto
 
-Run and supervise many coding agents at once. Each worker is one agent (Claude Code, Codex,
-opencode, or any terminal program) working in its own directory, either a git worktree or a
-scratch dir. `synto` gives you one dashboard over all of them.
+**A fast terminal dashboard for running many Claude Code agents at once.** Each worker is one
+agent in its own git worktree (or scratch dir), in its own tmux window. synto shows them all
+live, tells you which ones need you, and gets out of the way.
 
-Use workers however suits the work. Keep one for weeks, like a teammate you check in with and
-hand new problems to (a long research thread, say), or start one for a single job and remove it
-when the job is done. Long-lived workers get help staying sharp: synto shows when a
-conversation has grown heavy and can refresh it into a fresh one primed with the worker's notes.
+<!-- Demo GIF goes here: docs/demo.gif -->
+
+- **Agents can delegate to agents.** A worker can start child workers (`synto new`), wait on
+  them (`synto wait`) and read their outputs, and you watch the whole tree.
+- **Nothing is lost on a crash or reboot.** Workers, worktrees and Claude conversations are on
+  disk; `R` resumes every lost worker, each in its own conversation.
+- **Long-lived workers stay sharp.** Keep a worker for weeks: it keeps notes, synto flags a
+  conversation that has grown heavy, and `r` continues it in a fresh one primed with those notes.
+- **Live, and fast.** Claude Code hooks report status as it happens (a worker waiting on you
+  shows within ~50 ms); each worker's uncommitted files, commits and PRs are on the dashboard.
+- **You stay in the terminal, and you don't need to know tmux.** `s` drops you into a shell
+  in a worker's worktree, and the key back is always on screen.
+
+Built for [Claude Code](https://claude.com/claude-code). Other terminal agents run too, without
+live status.
+
+## Install
+
+```bash
+brew install tmux     # or apt install tmux; synto needs tmux 3.2+
+cargo install synto   # or a prebuilt binary from GitHub Releases
+```
+
+From source: `cargo install --locked --git https://github.com/trungda/synto synto`.
 
 The name is from the Greek _syntonistís_ (συντονιστής), "coordinator".
 
@@ -70,6 +90,13 @@ terminal = true # true: tmux window next to the agent; false: GUI app in the bac
 
 `terminal` is guessed when unset (`code`, `cursor`, `zed`, `subl`, JetBrains IDEs are GUI).
 
+Close the terminal whenever you like: agents keep running in tmux, and `synto` brings the
+dashboard back.
+
+Use workers however suits the work. Keep one for weeks, like a teammate you check in with and
+hand new problems to (a long research thread, say), or start one for a single job and remove it
+(`D`) when the job is done.
+
 ### Long-lived workers: notes and refresh
 
 A conversation that runs for days grows heavy: Claude compacts it (losing detail) and answers
@@ -114,13 +141,6 @@ Workers, worktrees, outputs and Claude conversations are all on disk (`~/.synto/
 `~/.synto/workers/`, the worktrees, Claude's transcripts); only the running processes are lost.
 Run `synto`: workers whose panes vanished show `✗ killed`, and `R` (or `synto resume --all`)
 restarts them all, continuing each Claude conversation. Workers you stopped with `x` stay stopped.
-
-## Install
-
-```bash
-brew install tmux       # synto needs tmux 3.2+; it tells you if it's missing
-make install            # cargo install --locked --path crates/synto  ->  ~/.cargo/bin/synto
-```
 
 ## Architecture
 
