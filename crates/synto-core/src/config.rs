@@ -61,7 +61,8 @@ system_prompt = true
 # kind = "generic": any terminal program. `{prompt}` expands to the prompt,
 # `{id}`, `{worker_dir}` and `{outputs}` to the worker's values. Status comes from
 # the process exiting; resume runs `resume` in the worker's directory.
-# These flags are unverified -- check each agent's `--help`.
+# Experimental: Codex and opencode are untested with synto so far (Claude Code
+# is first-class; more agents are on the roadmap). Check each agent's `--help`.
 [agents.codex]
 kind = "generic"
 start = "codex {prompt}"

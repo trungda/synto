@@ -1051,12 +1051,19 @@ fn system_prompt(handle: &str, outputs: &Path, notes: &Path) -> String {
          sources), decisions and why (including what you rejected), open questions and next \
          steps. Update them at milestones. When this conversation grows long, the human may \
          refresh you: you continue in a fresh conversation that starts from these notes.\n\
-         - To delegate work to a separate agent the human can watch, run \
+         - To delegate work to separate agents the human can watch, run \
          `synto new '<what it should do>'`; it prints the new worker's handle. Add \
-         `--repo <path>` for a git worktree, `--agent <name>` to pick the agent. \
-         `synto wait <handle>` blocks until it stops, `synto path <handle> --outputs` prints \
-         its outputs directory and `synto ls` lists workers. Prefer this over invoking other \
-         agent CLIs directly.\n\
+         `--repo <path>` for a git worktree, `--agent <name>` to pick the agent. Ask each \
+         worker to write its results to its outputs directory. Use this when the human asks \
+         for workers or the work deserves its own worktree; your built-in sub-agents are fine \
+         for quick lookups.\n\
+         - Wait with `synto wait <handle>... --timeout 300`: once they stop working it prints \
+         each worker's handle and status. If it times out (exit code 2) they are still \
+         working: run it again. A worker reported as `waiting` is stuck on a question or \
+         permission prompt: tell the human which one needs them rather than using its \
+         unfinished output. `synto path <handle> --outputs` prints a worker's outputs \
+         directory and `synto ls` lists workers. Prefer this over invoking other agent CLIs \
+         directly.\n\
          - PRs you open with `gh pr create` are recorded for the human automatically; for a PR \
          opened any other way, run `synto pr add <url>`.\n",
         outputs = outputs.display(),
@@ -1857,6 +1864,14 @@ mod tests {
         // Not a worker: the editor's window never changes worker state.
         drop(spawned);
         assert_eq!(f.synto.worker("e").unwrap().tmux_pane, worker.tmux_pane);
+    }
+
+    #[test]
+    fn system_prompt_teaches_waiting_that_survives_timeouts() {
+        let text = system_prompt("w", Path::new("/o"), Path::new("/n.md"));
+        assert!(text.contains("synto wait <handle>... --timeout 300"));
+        assert!(text.contains("run it again"));
+        assert!(text.contains("`waiting`"));
     }
 
     #[test]

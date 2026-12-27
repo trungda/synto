@@ -1,8 +1,9 @@
 # synto
 
-**A fast terminal dashboard for running many Claude Code agents at once.** Each worker is one
-agent in its own git worktree (or scratch dir), in its own tmux window. synto shows them all
-live, tells you which ones need you, and gets out of the way.
+**A fast terminal supervisor for running many coding agents at once.** Each worker is one agent
+in its own git worktree (or scratch dir), in its own tmux window. synto shows them all live,
+tells you which ones need you, and gets out of the way. Claude Code is first-class today; more
+agents are next on the [roadmap](#roadmap).
 
 <!-- Demo GIF goes here: docs/demo.gif -->
 
@@ -17,8 +18,18 @@ live, tells you which ones need you, and gets out of the way.
 - **You stay in the terminal, and you don't need to know tmux.** `s` drops you into a shell
   in a worker's worktree, and the key back is always on screen.
 
-Built for [Claude Code](https://claude.com/claude-code). Other terminal agents run too, without
-live status.
+| agent                                         | live status | exact resume       | delegation |
+| --------------------------------------------- | ----------- | ------------------ | ---------- |
+| [Claude Code](https://claude.com/claude-code) | ✓ (hooks)   | ✓                  | ✓          |
+| any other terminal agent (Codex, opencode, …) | until exit  | its resume command | –          |
+
+### Why not Claude Code's sub-agents, or Claude Squad?
+
+Sub-agents share one directory, can't be watched or steered while they run, and end with their
+session. synto workers each get a worktree and a window you can jump into, survive reboots, and
+can run for weeks. Claude Squad and similar tools run agents side by side in tmux; synto adds
+agents that start and wait on other agents, and long-lived workers that refresh themselves from
+their notes.
 
 ## Install
 
@@ -245,7 +256,7 @@ start = "codex {prompt}" # {prompt} {id} {worker_dir} {outputs}
 resume = "codex resume --last"
 ```
 
-The flags for `codex` and `opencode` in the default config are unverified; check each tool's
+`codex` and `opencode` in the default config are experimental and untested so far; check each tool's
 `--help`.
 
 ## Agent and scripting API
@@ -277,14 +288,25 @@ running workers. Claude workers are told about these commands through their appe
 
 - A new directory may show Claude's "trust this folder" prompt: the worker stays `starting` and
   the dashboard says so; answer it in the worker's window.
-- Only tmux is supported; the `Mux` trait in `synto-mux` is where another backend would go.
-  Planned: a [Rex](https://flaviocopes.com/rex/) backend. Its CLI (`rex new`, `send`,
-  `capture`, `wait`, with `--json`) maps onto `Mux`, so synto would keep the worker layer
-  (worktrees, limits, child workers, PRs) and Rex would host the panes. Waiting on a Linux desktop
-  client and a stable CLI (Rex is closed source and in preview).
-- Not yet built: recipes (design → approve → implement → review, research fan-out/synthesis),
-  sub-agent rows in the worker tree with a transcript viewer, a project knowledge base, and
-  status hooks for non-Claude agents.
+- Two workers running dev servers can collide on ports; synto doesn't isolate them yet.
+
+## Roadmap
+
+- **More agents, first-class:** Codex, Gemini CLI, opencode. Each needs a live status signal
+  (hooks where the agent has them), exact resume, and synto's delegation instructions; the core
+  is agent-agnostic already.
+- **Land a worker's work** from the dashboard: review, merge or open a PR, then clean up.
+- **Take over from another device:** connect to a machine running synto from any laptop or a
+  phone.
+- **Notifications** when a worker needs you.
+- **Port and environment isolation** between workers.
+- **A [Rex](https://flaviocopes.com/rex/) backend.** Only tmux is supported today; the `Mux` trait
+  in `synto-mux` is where another backend goes. Rex's CLI (`rex new`, `send`, `capture`, `wait`,
+  with `--json`) maps onto `Mux`, so synto would keep the worker layer (worktrees, limits, child
+  workers, PRs) and Rex would host the panes. Waiting on a Linux desktop client and a stable CLI
+  (Rex is closed source and in preview).
+- Recipes (design → approve → implement → review; research fan-out and synthesis), sub-agent
+  rows in the worker tree with a transcript viewer, a project knowledge base.
 
 ## Development
 
