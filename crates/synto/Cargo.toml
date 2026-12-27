@@ -3,7 +3,11 @@ name = "synto"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Run and supervise many coding agents (Claude Code, Codex, opencode, ...) in tmux"
+repository.workspace = true
+description = "Run and supervise many Claude Code agents from one fast terminal dashboard, in tmux"
+readme = "../../README.md"
+keywords = ["claude", "agents", "tmux", "tui", "worktree"]
+categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
 name = "synto"
