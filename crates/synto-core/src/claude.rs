@@ -7,10 +7,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::ops::AddAssign;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -187,7 +187,7 @@ pub struct Subagent {
     pub last_tool: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SubagentMeta {
     #[serde(default)]
@@ -196,38 +196,6 @@ struct SubagentMeta {
     agent_type: String,
     #[serde(default)]
     finished: bool,
-}
-
-/// Sub-agents of the session whose transcript is `transcript`, oldest first.
-pub fn subagents(transcript: &Path) -> Vec<Subagent> {
-    let Some(dir) = subagents_dir(transcript) else {
-        return Vec::new();
-    };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    let mut agents: Vec<Subagent> = entries
-        .filter_map(|entry| entry.ok())
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let agent_id = name.strip_suffix(".meta.json")?.strip_prefix("agent-")?;
-            let meta: SubagentMeta =
-                serde_json::from_str(&std::fs::read_to_string(entry.path()).ok()?).ok()?;
-            let jsonl = dir.join(format!("agent-{agent_id}.jsonl"));
-            Some(Subagent {
-                agent_id: agent_id.to_owned(),
-                description: meta.description,
-                agent_type: meta.agent_type,
-                finished: meta.finished,
-                updated_ms: modified_ms(&jsonl)
-                    .or_else(|| modified_ms(&entry.path()))
-                    .unwrap_or_default(),
-                last_tool: read_activity(&jsonl).last_tool,
-            })
-        })
-        .collect();
-    agents.sort_by(|a, b| (a.updated_ms, &a.agent_id).cmp(&(b.updated_ms, &b.agent_id)));
-    agents
 }
 
 /// Claude Code's config directory: `$CLAUDE_CONFIG_DIR`, else `~/.claude`.
@@ -317,10 +285,28 @@ impl SessionStats {
 
 /// Reads token usage and working directories from transcripts, parsing only
 /// what was appended since the last call so it can run on every dashboard
-/// refresh.
+/// refresh. Activity and sub-agents are cached too, and only read again when
+/// their file changed.
 #[derive(Debug, Default)]
 pub struct TranscriptReader {
     files: HashMap<PathBuf, FileState>,
+    activities: HashMap<PathBuf, (Stamp, Activity)>,
+    metas: HashMap<PathBuf, (Stamp, Option<SubagentMeta>)>,
+}
+
+/// A file's size and modification time: when both match, its contents are
+/// taken as unchanged.
+type Stamp = (u64, SystemTime);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+fn stamp_ms((_, modified): Stamp) -> i64 {
+    modified
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as i64)
 }
 
 #[derive(Debug, Default)]
@@ -342,9 +328,78 @@ struct FileState {
     /// Context size as of the latest main-conversation model call.
     context: u64,
     compactions: u32,
+    /// The last call stopped at [`MAX_READ`] with more to read.
+    behind: bool,
 }
 
+/// Most bytes one [`TranscriptReader::session`] call reads per file, so a cold
+/// start over long transcripts is spread over several calls instead of
+/// blocking one for seconds.
+const MAX_READ: u64 = 4 * 1024 * 1024;
+
 impl TranscriptReader {
+    /// [`read_activity`], read again only when the transcript changed.
+    pub fn activity(&mut self, transcript: &Path) -> Activity {
+        let Some(stamp) = stamp(transcript) else {
+            return Activity::default();
+        };
+        if let Some((seen, activity)) = self.activities.get(transcript)
+            && *seen == stamp
+        {
+            return activity.clone();
+        }
+        let activity = read_activity(transcript);
+        self.activities
+            .insert(transcript.to_path_buf(), (stamp, activity.clone()));
+        activity
+    }
+
+    /// Sub-agents of the session whose transcript is `transcript`, oldest
+    /// first. Only files that changed since the last call are read.
+    pub fn subagents(&mut self, transcript: &Path) -> Vec<Subagent> {
+        let Some(dir) = subagents_dir(transcript) else {
+            return Vec::new();
+        };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut agents: Vec<Subagent> = entries
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let agent_id = name.strip_suffix(".meta.json")?.strip_prefix("agent-")?;
+                let meta_path = entry.path();
+                let meta_stamp = stamp(&meta_path)?;
+                let meta = self.meta(&meta_path, meta_stamp)?;
+                let jsonl = dir.join(format!("agent-{agent_id}.jsonl"));
+                let updated = stamp(&jsonl).unwrap_or(meta_stamp);
+                Some(Subagent {
+                    agent_id: agent_id.to_owned(),
+                    description: meta.description,
+                    agent_type: meta.agent_type,
+                    finished: meta.finished,
+                    updated_ms: stamp_ms(updated),
+                    last_tool: self.activity(&jsonl).last_tool,
+                })
+            })
+            .collect();
+        agents.sort_by(|a, b| (a.updated_ms, &a.agent_id).cmp(&(b.updated_ms, &b.agent_id)));
+        agents
+    }
+
+    fn meta(&mut self, path: &Path, stamp: Stamp) -> Option<SubagentMeta> {
+        if let Some((seen, meta)) = self.metas.get(path)
+            && *seen == stamp
+        {
+            return meta.clone();
+        }
+        let meta: Option<SubagentMeta> = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok());
+        self.metas.insert(path.to_path_buf(), (stamp, meta.clone()));
+        meta
+    }
+
     /// Stats of the session whose transcript is `transcript`.
     pub fn session(&mut self, transcript: &Path) -> SessionStats {
         let main = self.file(transcript);
@@ -368,6 +423,12 @@ impl TranscriptReader {
         stats
     }
 
+    /// Whether some transcript still has unread lines beyond what one call
+    /// reads (4 MB): call [`TranscriptReader::session`] again soon.
+    pub fn behind(&self) -> bool {
+        self.files.values().any(|state| state.behind)
+    }
+
     fn file(&mut self, path: &Path) -> &FileState {
         let state = self.files.entry(path.to_path_buf()).or_default();
         let Ok(mut file) = File::open(path) else {
@@ -378,58 +439,72 @@ impl TranscriptReader {
             // Rewritten from scratch: count again.
             *state = FileState::default();
         }
+        state.behind = false;
         if len == state.offset || file.seek(SeekFrom::Start(state.offset)).is_err() {
             return state;
         }
-        let mut bytes = Vec::new();
-        if file.read_to_end(&mut bytes).is_err() {
-            return state;
-        }
-        // Leave a partly written last line for the next call.
-        let Some(end) = bytes.iter().rposition(|&b| b == b'\n') else {
-            return state;
-        };
-        state.offset += end as u64 + 1;
-        for line in String::from_utf8_lossy(&bytes[..end]).lines() {
-            let Ok(entry) = serde_json::from_str::<Value>(line) else {
-                continue;
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        let mut consumed = 0;
+        loop {
+            line.clear();
+            let Ok(read) = reader.read_until(b'\n', &mut line) else {
+                break;
             };
-            if let Some(cwd) = entry["cwd"].as_str().map(PathBuf::from)
-                && state.dirs.last() != Some(&cwd)
-            {
-                state.dirs.retain(|dir| *dir != cwd);
-                state.dirs.push(cwd);
+            // EOF, or a partly written last line left for the next call.
+            if read == 0 || line.last() != Some(&b'\n') {
+                break;
             }
-            state.note_git(&entry);
-            if is_compaction(&entry) {
-                state.compactions += 1;
+            consumed += read as u64;
+            state.absorb(&String::from_utf8_lossy(&line[..read - 1]));
+            if consumed >= MAX_READ {
+                state.behind = true;
+                break;
             }
-            let message = &entry["message"];
-            let usage = &message["usage"];
-            if entry["type"] != "assistant" || !usage.is_object() {
-                continue;
-            }
-            if entry["isSidechain"] != true {
-                state.context = context_size(usage);
-            }
-            if let Some(id) = message["id"].as_str()
-                && !state.seen.insert(id.to_owned())
-            {
-                continue;
-            }
-            let count = |key: &str| usage[key].as_u64().unwrap_or_default();
-            state.usage += Usage {
-                input: count("input_tokens"),
-                cache_write: count("cache_creation_input_tokens"),
-                cache_read: count("cache_read_input_tokens"),
-                output: count("output_tokens"),
-            };
         }
+        state.offset += consumed;
         state
     }
 }
 
 impl FileState {
+    /// Counts one transcript line.
+    fn absorb(&mut self, line: &str) {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        if let Some(cwd) = entry["cwd"].as_str().map(PathBuf::from)
+            && self.dirs.last() != Some(&cwd)
+        {
+            self.dirs.retain(|dir| *dir != cwd);
+            self.dirs.push(cwd);
+        }
+        self.note_git(&entry);
+        if is_compaction(&entry) {
+            self.compactions += 1;
+        }
+        let message = &entry["message"];
+        let usage = &message["usage"];
+        if entry["type"] != "assistant" || !usage.is_object() {
+            return;
+        }
+        if entry["isSidechain"] != true {
+            self.context = context_size(usage);
+        }
+        if let Some(id) = message["id"].as_str()
+            && !self.seen.insert(id.to_owned())
+        {
+            return;
+        }
+        let count = |key: &str| usage[key].as_u64().unwrap_or_default();
+        self.usage += Usage {
+            input: count("input_tokens"),
+            cache_write: count("cache_creation_input_tokens"),
+            cache_read: count("cache_read_input_tokens"),
+            output: count("output_tokens"),
+        };
+    }
+
     /// Records PRs and pushes from one transcript entry. Claude Code tags git
     /// tool results with `toolUseResult.gitOperation`; the command output is
     /// parsed too, for the push's remote and for older Claude versions.
@@ -581,11 +656,6 @@ pub fn context_tokens(transcript: &Path) -> Option<u64> {
 fn subagents_dir(transcript: &Path) -> Option<PathBuf> {
     let stem = transcript.file_stem()?;
     Some(transcript.with_file_name(stem).join("subagents"))
-}
-
-fn modified_ms(path: &Path) -> Option<i64> {
-    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
-    Some(modified.duration_since(UNIX_EPOCH).ok()?.as_millis() as i64)
 }
 
 fn read_tail(path: &Path, max_bytes: u64) -> Option<String> {
@@ -973,7 +1043,7 @@ To github.com:o/r.git
         std::fs::write(sub.join("agent-a2.meta.json"), "{}").unwrap();
         std::fs::write(sub.join("agent-bad.meta.json"), "not json").unwrap();
 
-        let agents = subagents(&transcript);
+        let agents = TranscriptReader::default().subagents(&transcript);
         assert_eq!(agents.len(), 2);
         let a1 = agents.iter().find(|a| a.agent_id == "a1").unwrap();
         assert!(a1.finished);
@@ -982,5 +1052,37 @@ To github.com:o/r.git
         let a2 = agents.iter().find(|a| a.agent_id == "a2").unwrap();
         assert!(!a2.finished);
         assert!(a2.updated_ms > 0, "falls back to the meta file's mtime");
+    }
+
+    #[test]
+    fn long_transcripts_are_read_in_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.jsonl");
+        let filler = "x".repeat(10_000);
+        let mut text = String::new();
+        let mut messages = 0;
+        while text.len() < 2 * MAX_READ as usize + 1000 {
+            text.push_str(
+                &json!({"type": "assistant", "message": {
+                    "id": format!("m{messages}"), "usage": {"output_tokens": 1},
+                    "content": [{"type": "text", "text": filler}]}})
+                .to_string(),
+            );
+            text.push('\n');
+            messages += 1;
+        }
+        std::fs::write(&path, text).unwrap();
+
+        let mut reader = TranscriptReader::default();
+        let first = reader.session(&path).usage.output;
+        assert!(reader.behind());
+        assert!(0 < first && first < messages);
+        let mut calls = 1;
+        while reader.behind() {
+            reader.session(&path);
+            calls += 1;
+        }
+        assert_eq!(calls, 3);
+        assert_eq!(reader.session(&path).usage.output, messages);
     }
 }

@@ -159,7 +159,9 @@ pub fn show(synto: &Synto, key: &str, json: bool) -> anyhow::Result<()> {
     synto.reconcile()?;
     let worker = synto.worker(key)?;
     let transcript = worker.transcript_path.as_deref().map(Path::new);
-    let subagents = transcript.map(claude::subagents).unwrap_or_default();
+    let subagents = transcript
+        .map(|t| claude::TranscriptReader::default().subagents(t))
+        .unwrap_or_default();
     let activity = transcript.map(claude::read_activity).unwrap_or_default();
     let events = synto.store.recent_events(worker.id, 15)?;
     if json {

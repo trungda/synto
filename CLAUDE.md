@@ -11,6 +11,7 @@ make test               # cargo test --workspace (tmux tests use a private -L so
 make lint               # clippy -D warnings, cargo machete, rustdoc -D warnings
 make fmt                # cargo +nightly fmt --all + dprint fmt
 ./scripts/smoke.sh      # end-to-end: real tmux server, throwaway SYNTO_HOME, fake claude
+./scripts/perf.sh       # dashboard latency/CPU against N fake workers (SYNTO_TRACE=1 timings)
 ```
 
 ## Crates

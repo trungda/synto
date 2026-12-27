@@ -128,6 +128,19 @@ impl Synto<Tmux> {
             .with_first_window(DASHBOARD_WINDOW, dashboard_command(&exe, home.root()));
         Ok(Synto::with_parts(home, config, store, mux, exe))
     }
+
+    /// Another handle on the same home with its own database connection, for
+    /// a background thread.
+    pub fn reopen(&self) -> Result<Self> {
+        let store = Store::open(&self.home.db())?;
+        Ok(Synto::with_parts(
+            self.home.clone(),
+            self.config.clone(),
+            store,
+            self.mux.clone(),
+            self.exe.clone(),
+        ))
+    }
 }
 
 impl<M: Mux> Synto<M> {
@@ -399,6 +412,11 @@ impl<M: Mux> Synto<M> {
 
     /// Brings stored statuses in line with the panes that actually exist.
     pub fn reconcile(&self) -> Result<()> {
+        self.reconcile_panes().map(drop)
+    }
+
+    /// [`Synto::reconcile`], returning the panes of synto's session it saw.
+    pub fn reconcile_panes(&self) -> Result<Vec<PaneInfo>> {
         let live = self.live_panes()?;
         for worker in self.store.list_workers()? {
             if !worker.status.is_live() || worker.tmux_pane.is_none() {
@@ -419,7 +437,7 @@ impl<M: Mux> Synto<M> {
                 Some(_) => {}
             }
         }
-        Ok(())
+        Ok(live.panes.into_values().collect())
     }
 
     /// Status fallback for Claude workers whose hooks never reported in (they
@@ -870,11 +888,10 @@ impl<M: Mux> Synto<M> {
     }
 
     fn live_panes(&self) -> Result<LivePanes> {
+        let (server, panes) = self.mux.live_panes()?;
         Ok(LivePanes {
-            server: self.mux.server_id()?,
-            panes: self
-                .mux
-                .panes()?
+            server,
+            panes: panes
                 .into_iter()
                 .map(|pane| (pane.pane.clone(), pane))
                 .collect(),
@@ -1163,6 +1180,7 @@ mod tests {
                 pane: pane.pane.clone(),
                 dead: false,
                 current_command: "agent".to_owned(),
+                visible: false,
             });
             Ok(pane)
         }
@@ -1884,6 +1902,7 @@ mod tests {
                 pane: old.tmux_pane.clone().unwrap(),
                 dead: false,
                 current_command: "synto".to_owned(),
+                visible: false,
             });
         }
         f.synto.reconcile().unwrap();

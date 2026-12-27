@@ -350,10 +350,11 @@ fn draw_detail(frame: &mut Frame<'_>, area: Rect, app: &App<'_>) {
             let start = end.saturating_sub(inner_height);
             Text::from(all[start..end].join("\n"))
         }
-        None => Text::styled(
+        None if detail.loaded => Text::styled(
             "no pane — r to resume, D to remove",
             Style::new().dark_gray(),
         ),
+        None => Text::default(),
     };
     frame.render_widget(Paragraph::new(body).block(block), screen);
 }
