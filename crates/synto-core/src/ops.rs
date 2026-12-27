@@ -574,6 +574,19 @@ impl<M: Mux> Synto<M> {
         Ok(Opened::Background)
     }
 
+    /// A shell in `dir` (one of `worker`'s directories), in a window named
+    /// `sh/<handle>` next to the agent's: created on first use, the same one
+    /// afterwards.
+    pub fn open_shell(&self, worker: &Worker, dir: &Path) -> Result<PaneRef> {
+        let command = format!(
+            "cd {} && exec \"${{SHELL:-/bin/sh}}\"",
+            quote(&path_string(dir))
+        );
+        Ok(self
+            .mux
+            .ensure_window(&format!("sh/{}", worker.handle), &command)?)
+    }
+
     /// Records PRs for a worker; `true` if any was new.
     pub fn record_prs(&self, worker_id: i64, prs: &[PrRef]) -> Result<bool> {
         let mut added = false;
@@ -1189,8 +1202,25 @@ mod tests {
             Ok(Some(format!("server-{}", self.server.get())))
         }
 
-        fn ensure_window(&self, _name: &str, _command: &str) -> synto_mux::Result<PaneRef> {
-            unimplemented!("not used by ops")
+        fn ensure_window(&self, name: &str, command: &str) -> synto_mux::Result<PaneRef> {
+            // Like tmux: an existing window of that name is reused.
+            if let Some(n) = self
+                .spawned
+                .borrow()
+                .iter()
+                .position(|(existing, ..)| existing == name)
+            {
+                return Ok(PaneRef {
+                    window: format!("@{n}"),
+                    pane: format!("%{n}"),
+                });
+            }
+            self.spawn(&SpawnSpec {
+                name,
+                dir: Path::new("/"),
+                command,
+                env: &[],
+            })
         }
 
         fn panes(&self) -> synto_mux::Result<Vec<PaneInfo>> {
@@ -1817,6 +1847,19 @@ mod tests {
         // Not a worker: the editor's window never changes worker state.
         drop(spawned);
         assert_eq!(f.synto.worker("e").unwrap().tmux_pane, worker.tmux_pane);
+    }
+
+    #[test]
+    fn shell_opens_once_per_worker_in_its_dir() {
+        let f = fixture();
+        let worker = f.synto.new_worker(req("sh", "shell")).unwrap();
+        let dir = Path::new("/work/it's here");
+        let first = f.synto.open_shell(&worker, dir).unwrap();
+        assert_eq!(f.synto.open_shell(&worker, dir).unwrap(), first);
+        let spawned = f.synto.mux.spawned.borrow();
+        let (name, _, command, _) = spawned.last().unwrap();
+        assert_eq!(name, "sh/sh");
+        assert!(command.starts_with(&format!("cd {} && exec", quote("/work/it's here"))));
     }
 
     #[test]

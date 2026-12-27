@@ -13,9 +13,10 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use synto_core::Synto;
 use synto_core::claude::{Activity, SessionStats, Subagent, TranscriptReader};
 use synto_core::pr::PrRef;
-use synto_core::{Synto, worktree};
+use synto_core::worktree::{self, Changes};
 use synto_mux::Mux;
 use synto_store::{Event as WorkerEvent, Pr, Worker};
 
@@ -39,6 +40,18 @@ const SCREEN_HIDDEN: Duration = Duration::from_secs(1);
 /// How often the selected worker's repositories (and their branches) are
 /// looked up again.
 const REPOS: Duration = Duration::from_secs(5);
+/// How often worktrees are considered for a `git status`.
+const GIT: Duration = Duration::from_millis(500);
+/// The selected worker's worktree is checked this often (with its changes
+/// since the base commit).
+const GIT_SELECTED: Duration = Duration::from_secs(2);
+/// Other worktrees: once their agent did something (status or transcript
+/// changed), at most this often...
+const GIT_ACTIVE: Duration = Duration::from_secs(10);
+/// ...and otherwise this often while the worker runs.
+const GIT_IDLE: Duration = Duration::from_secs(60);
+/// Longest one cycle spends running `git`.
+const GIT_BUDGET: Duration = Duration::from_millis(50);
 /// Longest one cycle spends reading transcripts; the rest waits for the next
 /// cycle, so a cold start never holds up status updates for long.
 const STATS_BUDGET: Duration = Duration::from_millis(30);
@@ -61,6 +74,8 @@ pub enum Update {
     Stats(HashMap<i64, SessionStats>),
     /// Recorded pull requests per worker id.
     Prs(HashMap<i64, Vec<Pr>>),
+    /// Git state of each worker's worktree.
+    Git(HashMap<i64, Changes>),
     Detail(Box<DetailData>),
     Error(String),
 }
@@ -111,6 +126,7 @@ impl Loader {
 struct Clock {
     reconciled: Option<Instant>,
     stats: Option<Instant>,
+    git: Option<Instant>,
     screen: Option<Instant>,
     repos: Option<Instant>,
 }
@@ -148,6 +164,9 @@ struct State {
     workers: Vec<Worker>,
     stats: HashMap<i64, SessionStats>,
     prs: HashMap<i64, Vec<Pr>>,
+    git: HashMap<i64, Changes>,
+    /// When each worktree was last checked, and its activity key then.
+    git_checked: HashMap<i64, (Instant, (i64, u64))>,
     detail: DetailData,
     /// Directories the repos in `detail` were computed from.
     repos_from: Vec<PathBuf>,
@@ -180,6 +199,8 @@ impl State {
             workers: Vec::new(),
             stats: HashMap::new(),
             prs: HashMap::new(),
+            git: HashMap::new(),
+            git_checked: HashMap::new(),
             detail: DetailData::default(),
             repos_from: Vec::new(),
             last_error: None,
@@ -280,6 +301,14 @@ impl State {
             self.trace.mark("stats");
         }
 
+        if selection_changed || due(self.clock.git, GIT) {
+            self.clock.git = Some(Instant::now());
+            if self.load_git(selection_changed) {
+                sent &= self.send(Update::Git(self.git.clone()));
+            }
+            self.trace.mark("git");
+        }
+
         prs_changed |= self.apply_pr_lookups();
         if prs_changed {
             let mut prs: HashMap<i64, Vec<Pr>> = HashMap::new();
@@ -364,6 +393,69 @@ impl State {
             .collect();
         self.stats_pending = pending || self.transcripts.behind();
         stats
+    }
+
+    /// Runs `git status` in the worktrees that are due, within
+    /// [`GIT_BUDGET`]; `true` if anything changed.
+    fn load_git(&mut self, selection_changed: bool) -> bool {
+        let started = Instant::now();
+        let mut workers: Vec<Worker> = self
+            .workers
+            .iter()
+            .filter(|worker| worker.repo.is_some())
+            .cloned()
+            .collect();
+        workers.sort_by_key(|worker| Some(worker.id) != self.selected);
+        let ids: Vec<i64> = workers.iter().map(|worker| worker.id).collect();
+        let before = self.git.len();
+        self.git.retain(|id, _| ids.contains(id));
+        let mut changed = self.git.len() != before;
+        for worker in workers {
+            if started.elapsed() >= GIT_BUDGET {
+                break;
+            }
+            let selected = Some(worker.id) == self.selected;
+            let output = self
+                .stats
+                .get(&worker.id)
+                .map_or(0, |stats| stats.usage.output);
+            let key = (worker.updated_at, output);
+            let due = match self.git_checked.get(&worker.id) {
+                None => true,
+                Some(_) if selected && selection_changed => true,
+                Some((at, _)) if selected => at.elapsed() >= GIT_SELECTED,
+                Some((at, last)) => {
+                    (*last != key && at.elapsed() >= GIT_ACTIVE)
+                        || (worker.status.is_live() && at.elapsed() >= GIT_IDLE)
+                }
+            };
+            if !due {
+                continue;
+            }
+            self.git_checked.insert(worker.id, (Instant::now(), key));
+            let base = worker.base_ref.as_deref().filter(|_| selected);
+            let changes = match worktree::changes(Path::new(&worker.dir), base) {
+                Ok(mut changes) => {
+                    if changes.since_base.is_none() {
+                        // Only the selected worker's is computed; keep the
+                        // last one seen.
+                        changes.since_base =
+                            self.git.get(&worker.id).and_then(|old| old.since_base);
+                    }
+                    changes
+                }
+                // A worktree removed by hand, say.
+                Err(_) => {
+                    changed |= self.git.remove(&worker.id).is_some();
+                    continue;
+                }
+            };
+            if self.git.get(&worker.id) != Some(&changes) {
+                self.git.insert(worker.id, changes);
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Records transcript PRs for workers whose list changed since the last

@@ -115,6 +115,83 @@ pub fn diff(dir: &Path, base: &str) -> Result<String> {
     Ok(out)
 }
 
+/// A worktree's changes at a glance, for the dashboard.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Changes {
+    /// Files with uncommitted changes, untracked ones included (what `git
+    /// status` lists).
+    pub uncommitted: usize,
+    /// Commits ahead of and behind the branch's upstream; `None` without one.
+    pub upstream: Option<(u64, u64)>,
+    /// Everything since the worker started, committed or not; only filled
+    /// by [`changes`] with a base.
+    pub since_base: Option<SinceBase>,
+}
+
+/// Committed and uncommitted work since a worker's base commit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SinceBase {
+    /// Tracked files changed (`git diff --shortstat <base>`).
+    pub files: u64,
+    pub added: u64,
+    pub removed: u64,
+    /// Commits on top of the base.
+    pub commits: u64,
+}
+
+/// What `git status` says about `dir` (one cheap command), plus, given
+/// `base`, the size of everything since it (two more). Never takes git's
+/// optional locks, so it can't get in the way of an agent's own git calls.
+pub fn changes(dir: &Path, base: Option<&str>) -> Result<Changes> {
+    let status = git(
+        dir,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+        ],
+    )?;
+    let mut changes = Changes::default();
+    for line in status.lines() {
+        if let Some(ab) = line.strip_prefix("# branch.ab ") {
+            let mut counts = ab
+                .split(' ')
+                .map(|n| n.trim_start_matches(['+', '-']).parse().unwrap_or(0));
+            changes.upstream = Some((counts.next().unwrap_or(0), counts.next().unwrap_or(0)));
+        } else if !line.starts_with('#') && !line.starts_with('!') && !line.is_empty() {
+            changes.uncommitted += 1;
+        }
+    }
+    if let Some(base) = base {
+        let stat = git(dir, &["--no-optional-locks", "diff", "--shortstat", base])?;
+        let commits = git(dir, &["rev-list", "--count", &format!("{base}..HEAD")])?;
+        let mut since = parse_shortstat(&stat);
+        since.commits = commits.trim().parse().unwrap_or(0);
+        changes.since_base = Some(since);
+    }
+    Ok(changes)
+}
+
+/// ` 3 files changed, 10 insertions(+), 2 deletions(-)` (empty: no changes).
+fn parse_shortstat(text: &str) -> SinceBase {
+    let mut since = SinceBase::default();
+    for part in text.split(',') {
+        let mut words = part.split_whitespace();
+        let (Some(n), Some(what)) = (words.next(), words.next()) else {
+            continue;
+        };
+        let n = n.parse().unwrap_or(0);
+        match what {
+            w if w.starts_with("file") => since.files = n,
+            w if w.starts_with("insertion") => since.added = n,
+            w if w.starts_with("deletion") => since.removed = n,
+            _ => {}
+        }
+    }
+    since
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -154,5 +231,56 @@ pub(crate) mod tests {
         remove(&root, &wt, true).unwrap();
         delete_branch(&root, "synto/t", true).unwrap();
         assert!(!wt.exists());
+    }
+
+    #[test]
+    fn changes_count_uncommitted_files_and_work_since_base() {
+        let repo = temp_repo();
+        let dir = repo.path();
+        let base = resolve(dir, "HEAD").unwrap();
+        assert_eq!(changes(dir, None).unwrap(), Changes::default());
+
+        std::fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        git(dir, &["commit", "-q", "-am", "more"]).unwrap();
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "x\n").unwrap();
+        let got = changes(dir, Some(&base)).unwrap();
+        assert_eq!(got.uncommitted, 2, "a modified file and an untracked one");
+        assert_eq!(got.upstream, None);
+        // Committed +2, then uncommitted -2: no net change to tracked files.
+        assert_eq!(
+            got.since_base,
+            Some(SinceBase {
+                files: 0,
+                added: 0,
+                removed: 0,
+                commits: 1
+            })
+        );
+
+        std::fs::write(dir.join("a.txt"), "uno\n").unwrap();
+        let since = changes(dir, Some(&base)).unwrap().since_base.unwrap();
+        assert_eq!((since.files, since.added, since.removed), (1, 1, 1));
+    }
+
+    #[test]
+    fn shortstat_parses_singular_and_missing_parts() {
+        let s = parse_shortstat(" 1 file changed, 1 insertion(+)");
+        assert_eq!((s.files, s.added, s.removed), (1, 1, 0));
+        assert_eq!(parse_shortstat(""), SinceBase::default());
+    }
+
+    #[test]
+    fn changes_report_commits_ahead_of_upstream() {
+        let origin = temp_repo();
+        let clone = tempfile::tempdir().unwrap();
+        let dir = clone.path().join("c");
+        git(origin.path(), &["clone", "-q", ".", &dir.to_string_lossy()]).unwrap();
+        git(&dir, &["config", "user.email", "t@example.com"]).unwrap();
+        git(&dir, &["config", "user.name", "t"]).unwrap();
+        std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+        git(&dir, &["add", "."]).unwrap();
+        git(&dir, &["commit", "-q", "-m", "b"]).unwrap();
+        assert_eq!(changes(&dir, None).unwrap().upstream, Some((1, 0)));
     }
 }
