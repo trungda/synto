@@ -26,6 +26,7 @@ back to the dashboard.
 | ------- | ----------------------------------------------------------------------- |
 | `n`     | new worker: prompt (required), agent and repo (pre-filled)              |
 | `enter` | jump to the worker's window (`Ctrl-b 0` returns)                        |
+| `s`     | shell in the repo the agent last worked in, next to the agent's window  |
 | `o`     | open the repo the agent last worked in, in your editor (see below)      |
 | `m`     | type a message into the agent (paste and multi-line work)               |
 | `e`     | rename the worker (display name only)                                   |
@@ -39,12 +40,19 @@ back to the dashboard.
 | `j` `k` | move · `g` `G` top / bottom · `?` help · `q` quit (agents keep running) |
 
 Status: `●` running · `◉` waiting for you · `○` idle · `◌` starting · `✓` exited · `✗` killed.
+`±N` after a worker means N files in its worktree have uncommitted changes; the detail pane's
+`changes` line adds everything since the worker started (files, `+`/`−` lines, commits) and
+whether its branch is pushed.
 Claude workers report status through hooks. If a wrapper keeps the hooks from running, synto
 falls back to the session transcript (running vs idle; a permission prompt shows as running).
 
 The header's `Σ` line sums token usage over every Claude worker, finished ones included (read
 from Claude's transcripts; input counts every call's full context, so most of it is cache reads).
 The detail pane shows the selected worker's share.
+
+To poke at a worktree yourself (`git status`, `git diff`, `git commit`, tests), press `s`: a
+shell opens in a tmux window next to the agent's (`sh/<handle>`), in the repo the agent last worked
+in. `Ctrl-b 0` comes back; `s` again returns to the same shell.
 
 Agents don't always stay in their worktree: Claude can `cd` into other checkouts. The detail
 pane's `repos` lists every git repository the agent worked in (from its transcript), most recent

@@ -3,6 +3,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use synto_core::worktree::Changes;
 use synto_store::{Status, now_millis};
 
 use super::input::Input;
@@ -115,6 +116,14 @@ fn draw_list(frame: &mut Frame<'_>, area: Rect, app: &App<'_>) {
                     Style::new().fg(Color::Magenta),
                 ));
             }
+            if let Some(changes) = app.git.get(&worker.id)
+                && changes.uncommitted > 0
+            {
+                spans.push(Span::styled(
+                    format!(" · ±{}", changes.uncommitted),
+                    Style::new().fg(Color::Yellow),
+                ));
+            }
             if worker.status == Status::Waiting {
                 spans.push(Span::styled("  needs you", status_style(Status::Waiting)));
             }
@@ -197,6 +206,9 @@ fn draw_detail(frame: &mut Frame<'_>, area: Rect, app: &App<'_>) {
     field(&mut lines, "dir", worker.dir.clone());
     if let Some(branch) = &worker.branch {
         field(&mut lines, "branch", branch.clone());
+    }
+    if let Some(changes) = app.git.get(&worker.id) {
+        field(&mut lines, "changes", describe_changes(changes));
     }
     if let Some(parent) = worker
         .parent_id
@@ -323,7 +335,13 @@ fn draw_detail(frame: &mut Frame<'_>, area: Rect, app: &App<'_>) {
         }
     }
 
-    let info_height = (lines.len() as u16 + 2).min(area.height / 2).max(3);
+    // Rows once long lines (a deep `dir`, say) wrap inside the borders.
+    let inner_width = area.width.saturating_sub(2).max(1) as usize;
+    let rows: usize = lines
+        .iter()
+        .map(|line| line.width().div_ceil(inner_width).max(1))
+        .sum();
+    let info_height = (rows as u16 + 2).min(area.height / 2).max(3);
     let [info, screen] =
         Layout::vertical([Constraint::Length(info_height), Constraint::Min(3)]).areas(area);
     frame.render_widget(
@@ -441,12 +459,51 @@ fn draw_new_form(frame: &mut Frame<'_>, form: &NewForm) {
     );
 }
 
+/// `2 uncommitted files · 5 files +120 −14 since start, 3 commits · ↑1 ↓2`.
+fn describe_changes(changes: &Changes) -> String {
+    let mut parts = Vec::new();
+    parts.push(match changes.uncommitted {
+        0 => "clean".to_owned(),
+        1 => "1 uncommitted file".to_owned(),
+        n => format!("{n} uncommitted files"),
+    });
+    if let Some(since) = changes.since_base {
+        let files = if since.files == 1 { "file" } else { "files" };
+        let commits = if since.commits == 1 {
+            "commit"
+        } else {
+            "commits"
+        };
+        parts.push(format!(
+            "{} {files} +{} −{} since start, {} {commits}",
+            since.files, since.added, since.removed, since.commits
+        ));
+    }
+    match changes.upstream {
+        Some((0, 0)) => parts.push("pushed".to_owned()),
+        Some((ahead, behind)) => {
+            let mut sync = Vec::new();
+            if ahead > 0 {
+                sync.push(format!("↑{ahead} unpushed"));
+            }
+            if behind > 0 {
+                sync.push(format!("↓{behind} behind"));
+            }
+            parts.push(sync.join(" "));
+        }
+        None => {}
+    }
+    parts.join(" · ")
+}
+
 fn draw_help(frame: &mut Frame<'_>) {
     let area = centered(frame.area(), 70, 70);
     frame.render_widget(Clear, area);
     let text = "\
 enter   jump to the worker's window (Ctrl-b 0 comes back here)
 n       start a new worker: type what the agent should do, press enter
+s       shell in the repo the agent last worked in, in a window next to the
+        agent's (Ctrl-b 0 comes back; s again returns to the same shell)
 o       open the repo the agent last worked in with your editor
         ([editor] in config.toml; default $VISUAL / $EDITOR / code)
 m       type a message into the agent (paste works, multi-line ok)
@@ -466,6 +523,7 @@ In text boxes: ←/→ move, Option-←/→ by word, Home/End or Ctrl-A/E, Ctrl-
 q       quit (agents keep running in tmux)
 
 Statuses: ● running  ◉ waiting for you  ○ idle  ◌ starting  ✓ exited  ✗ killed
+±N: files with uncommitted changes in the worker's worktree
 Claude workers report status through hooks (or, if those never run, their
 transcript); other agents show running until they exit (the screen line shows when output last changed).
 
@@ -515,4 +573,37 @@ fn centered(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
     ])
     .areas(middle);
     center
+}
+
+#[cfg(test)]
+mod tests {
+    use synto_core::worktree::SinceBase;
+
+    use super::*;
+
+    #[test]
+    fn changes_read_like_git() {
+        let clean = Changes::default();
+        assert_eq!(describe_changes(&clean), "clean");
+        let busy = Changes {
+            uncommitted: 2,
+            upstream: Some((1, 2)),
+            since_base: Some(SinceBase {
+                files: 5,
+                added: 120,
+                removed: 14,
+                commits: 1,
+            }),
+        };
+        assert_eq!(
+            describe_changes(&busy),
+            "2 uncommitted files · 5 files +120 −14 since start, 1 commit · ↑1 unpushed ↓2 behind"
+        );
+        let pushed = Changes {
+            uncommitted: 1,
+            upstream: Some((0, 0)),
+            since_base: None,
+        };
+        assert_eq!(describe_changes(&pushed), "1 uncommitted file · pushed");
+    }
 }

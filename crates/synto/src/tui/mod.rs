@@ -21,6 +21,7 @@ use ratatui::crossterm::execute;
 use synto_core::claude::{Activity, SessionStats, Subagent, Usage};
 use synto_core::config::AgentKind;
 use synto_core::ops::{DASHBOARD_WINDOW, Opened, RemoveOptions, dashboard_command};
+use synto_core::worktree::Changes;
 use synto_core::{NewWorkerRequest, Synto};
 use synto_mux::{Mux, PaneRef};
 use synto_store::{Event as WorkerEvent, Pr, Worker};
@@ -242,6 +243,8 @@ pub struct App<'a> {
     pub stats: HashMap<i64, SessionStats>,
     /// Recorded pull requests per worker id.
     pub prs: HashMap<i64, Vec<Pr>>,
+    /// Git state of each worker's worktree.
+    pub git: HashMap<i64, Changes>,
     loader: Loader,
     /// The selection the loader was last told about.
     told_selection: Option<Option<i64>>,
@@ -262,6 +265,7 @@ impl<'a> App<'a> {
             message: None,
             stats: HashMap::new(),
             prs: HashMap::new(),
+            git: HashMap::new(),
             loader: Loader::start(synto.reopen()?),
             told_selection: None,
             needs_draw: true,
@@ -302,6 +306,7 @@ impl<'a> App<'a> {
             Update::Workers(workers) => self.set_workers(workers),
             Update::Stats(stats) => self.stats = stats,
             Update::Prs(prs) => self.prs = prs,
+            Update::Git(git) => self.git = git,
             Update::Detail(data) => self.set_detail(*data),
             Update::Error(text) => self.error(text),
         }
@@ -576,6 +581,13 @@ impl<'a> App<'a> {
                 )),
                 Err(err) => self.error(err.to_string()),
             },
+            KeyCode::Char('s') => {
+                let dir = self.editor_dir(&worker);
+                match self.synto.open_shell(&worker, &dir) {
+                    Ok(pane) => return Action::Attach(pane),
+                    Err(err) => self.error(format!("shell: {err}")),
+                }
+            }
             KeyCode::Char('o') => {
                 let dir = self.editor_dir(&worker);
                 match self.synto.open_editor(&worker, &dir) {
