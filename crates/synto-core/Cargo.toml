@@ -3,6 +3,8 @@ name = "synto-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Worker operations, Claude Code hooks and transcripts for synto"
 
 [dependencies]
 dirs = { workspace = true }

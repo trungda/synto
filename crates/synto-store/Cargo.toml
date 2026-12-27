@@ -3,6 +3,8 @@ name = "synto-store"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "SQLite state for synto (workers, events, pull requests)"
 
 [dependencies]
 rusqlite = { workspace = true }

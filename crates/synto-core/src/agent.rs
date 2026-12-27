@@ -60,15 +60,17 @@ fn claude_command(agent: &AgentConfig, ctx: &LaunchContext<'_>, mode: LaunchMode
         words.push("--settings".to_owned());
         words.push(quote(&settings.to_string_lossy()));
     }
+    // Appended system prompts aren't stored with the conversation, so a
+    // resumed one needs it again.
+    if let (true, Some(file)) = (agent.system_prompt, ctx.system_prompt_file) {
+        words.push("--append-system-prompt".to_owned());
+        words.push(file_contents(&file.to_string_lossy()));
+    }
     match mode {
         LaunchMode::Start => {
             if let (true, Some(session_id)) = (agent.session_id, ctx.session_id) {
                 words.push("--session-id".to_owned());
                 words.push(quote(session_id));
-            }
-            if let (true, Some(file)) = (agent.system_prompt, ctx.system_prompt_file) {
-                words.push("--append-system-prompt".to_owned());
-                words.push(file_contents(&file.to_string_lossy()));
             }
             if let Some(prompt) = ctx.prompt_file {
                 words.push(file_contents(&prompt.to_string_lossy()));
@@ -151,13 +153,14 @@ mod tests {
         let p = paths();
         assert_eq!(
             agent_command(claude, &ctx(&p, true), LaunchMode::Start),
-            "claude --settings /s/workers/t/claude-settings.json --session-id sid-1 \
-             --append-system-prompt \"$(cat /s/workers/t/system.md)\" \
+            "claude --settings /s/workers/t/claude-settings.json \
+             --append-system-prompt \"$(cat /s/workers/t/system.md)\" --session-id sid-1 \
              \"$(cat /s/workers/t/prompt.md)\""
         );
         assert_eq!(
             agent_command(claude, &ctx(&p, true), LaunchMode::Resume),
-            "claude --settings /s/workers/t/claude-settings.json --resume sid-1"
+            "claude --settings /s/workers/t/claude-settings.json \
+             --append-system-prompt \"$(cat /s/workers/t/system.md)\" --resume sid-1"
         );
 
         let mut no_session = claude.clone();

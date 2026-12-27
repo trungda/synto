@@ -152,8 +152,17 @@ fn draw_list(frame: &mut Frame<'_>, area: Rect, app: &App<'_>) {
     if empty {
         let inner = area.inner(ratatui::layout::Margin::new(2, 1));
         frame.render_widget(
-            Paragraph::new("No workers yet.\n\nPress n to start an agent,\nor run `synto new <id> --prompt '...'`.")
-                .dark_gray(),
+            Paragraph::new(format!(
+                "No workers yet.\n\n\
+                 Press n, type what an agent should do, press enter.\n\
+                 It gets its own git worktree and its own tmux window.\n\n\
+                 enter jumps into a worker; {} comes back.\n\
+                 Agents keep running when you quit or close the terminal.\n\n\
+                 ? lists every key.",
+                app.back_keys
+            ))
+            .wrap(Wrap { trim: false })
+            .dark_gray(),
             inner,
         );
     }
@@ -419,7 +428,7 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App<'_>) {
             Some((text, true)) => Line::from(format!(" {text}")).red(),
             Some((text, false)) => Line::from(format!(" {text}")).green(),
             None => Line::from(format!(
-                " enter jump ({} back) · s shell · o editor · n new · m message · e rename · r refresh/resume · x stop · d diff · D remove · ? help · q quit",
+                " n new · enter jump ({} back) · ? help · q quit · s shell · m message · d diff · o editor · r refresh/resume · x stop · D remove · e rename",
                 app.back_keys
             ))
             .dark_gray(),
