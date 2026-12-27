@@ -38,6 +38,8 @@ const HOOKS: &[(&str, &str, bool)] = &[
 /// The worker may edit its notes file (outside its working directory) without
 /// a permission prompt, so a refresh's checkpoint never stalls on one.
 pub fn settings_json(synto_exe: &Path, home: &Path, worker_id: i64, notes: &Path) -> Value {
+    // `//` starts an absolute path in Claude's permission rules.
+    let workers = format!("Read(/{}/workers/**)", home.display());
     let exe = quote(&synto_exe.to_string_lossy());
     let home = quote(&home.to_string_lossy());
     let mut hooks = serde_json::Map::new();
@@ -52,11 +54,24 @@ pub fn settings_json(synto_exe: &Path, home: &Path, worker_id: i64, notes: &Path
     }
     // `//` starts an absolute path in Claude's permission rules.
     let notes = format!("/{}", notes.display());
+    let mut allow = vec![format!("Read({notes})"), format!("Edit({notes})")];
+    // Delegating never stalls on a permission prompt: starting and waiting
+    // on child workers, and reading their outputs. Commands that stop or
+    // remove workers still ask.
+    allow.extend(
+        DELEGATION_COMMANDS
+            .iter()
+            .map(|command| format!("Bash(synto {command}:*)")),
+    );
+    allow.push(workers);
     json!({
         "hooks": hooks,
-        "permissions": { "allow": [format!("Read({notes})"), format!("Edit({notes})")] },
+        "permissions": { "allow": allow },
     })
 }
+
+/// `synto` subcommands a worker may run without a permission prompt.
+const DELEGATION_COMMANDS: &[&str] = &["new", "wait", "path", "ls", "show", "pr add", "pr ls"];
 
 /// Whether `text` is a settings file [`settings_json`] wrote, i.e. one synto may
 /// overwrite. Anything else (a file the user wrote, or one checked into the
@@ -68,21 +83,26 @@ pub fn is_synto_settings(text: &str) -> bool {
     let Some(Value::Object(hooks)) = settings.get("hooks") else {
         return false;
     };
-    // Besides hooks, synto writes only the notes file's permission rules.
-    let only_notes_rules = |permissions: &Value| {
+    // Besides hooks, synto writes only its own permission rules: the notes
+    // file, delegation commands and reading workers' directories.
+    let synto_rule = |rule: &str| {
+        rule.ends_with("/notes.md)")
+            || rule.starts_with("Bash(synto ")
+            || (rule.starts_with("Read(") && rule.ends_with("/workers/**)"))
+    };
+    let only_synto_rules = |permissions: &Value| {
         permissions.as_object().is_some_and(|permissions| {
             permissions.keys().all(|key| key == "allow")
                 && permissions["allow"].as_array().is_some_and(|rules| {
-                    rules.iter().all(|rule| {
-                        rule.as_str()
-                            .is_some_and(|rule| rule.ends_with("/notes.md)"))
-                    })
+                    rules
+                        .iter()
+                        .all(|rule| rule.as_str().is_some_and(synto_rule))
                 })
         })
     };
     settings
         .iter()
-        .all(|(key, value)| key == "hooks" || (key == "permissions" && only_notes_rules(value)))
+        .all(|(key, value)| key == "hooks" || (key == "permissions" && only_synto_rules(value)))
         && hooks
             .values()
             .flat_map(|entries| entries.as_array().into_iter().flatten())
@@ -731,14 +751,26 @@ mod tests {
         }
         assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "*");
         assert!(settings["hooks"]["Stop"][0].get("matcher").is_none());
-        // The notes file is editable without a permission prompt.
+        // The notes file is editable, and delegating runs, without a
+        // permission prompt; stopping or removing workers still asks.
         assert_eq!(
             settings["permissions"]["allow"],
             json!([
                 "Read(//h/.synto/workers/w/notes.md)",
-                "Edit(//h/.synto/workers/w/notes.md)"
+                "Edit(//h/.synto/workers/w/notes.md)",
+                "Bash(synto new:*)",
+                "Bash(synto wait:*)",
+                "Bash(synto path:*)",
+                "Bash(synto ls:*)",
+                "Bash(synto show:*)",
+                "Bash(synto pr add:*)",
+                "Bash(synto pr ls:*)",
+                "Read(//h/.synto/workers/**)"
             ])
         );
+        let text = settings.to_string();
+        assert!(!text.contains("synto rm") && !text.contains("synto stop"));
+        assert!(is_synto_settings(&text));
     }
 
     fn usage_line(id: &str, input: u64, output: u64) -> String {
