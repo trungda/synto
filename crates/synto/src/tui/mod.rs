@@ -20,10 +20,10 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 use synto_core::claude::{Activity, SessionStats, Subagent, Usage};
 use synto_core::config::AgentKind;
-use synto_core::ops::{DASHBOARD_WINDOW, Opened, RemoveOptions, dashboard_command};
+use synto_core::ops::{Opened, RemoveOptions};
 use synto_core::worktree::Changes;
 use synto_core::{NewWorkerRequest, Synto};
-use synto_mux::{Mux, PaneRef};
+use synto_mux::{Jump, Mux, PaneRef};
 use synto_store::{Event as WorkerEvent, Pr, Worker};
 
 use self::input::Input;
@@ -38,32 +38,8 @@ const REDRAW: Duration = Duration::from_secs(1);
 /// Lines one wheel notch scrolls the screen pane.
 const WHEEL_LINES: usize = 3;
 
-/// `synto` with no arguments: open (or create) synto's tmux session with the
-/// dashboard as its `dash` window. Inside tmux on the same server this
-/// switches the current client there rather than starting a second dashboard
-/// in the current pane.
-pub fn launch(synto: &Synto) -> anyhow::Result<()> {
-    // Remember where the user started synto, so the new-worker form can offer
-    // that repository even when the dashboard window already existed.
-    if let Ok(cwd) = std::env::current_dir() {
-        let _ = std::fs::write(synto.home.launch_dir(), cwd.to_string_lossy().as_bytes());
-    }
-    let exe = std::env::current_exe()?.canonicalize()?;
-    let command = dashboard_command(&exe, synto.home.root());
-    let dash = synto.mux.ensure_window(DASHBOARD_WINDOW, &command)?;
-    if synto.mux.switch_to(&dash)? {
-        return Ok(());
-    }
-    // Outside tmux, or inside a different tmux server: attach this terminal.
-    // TMUX is cleared because tmux refuses to attach from inside a session.
-    let status = synto.mux.attach_command().env_remove("TMUX").status()?;
-    if !status.success() {
-        anyhow::bail!("tmux attach failed ({status})");
-    }
-    Ok(())
-}
-
-/// Runs the dashboard in the current terminal.
+/// `synto` with no arguments: runs the dashboard in the current terminal.
+/// Every `synto` is its own dashboard over the same workers.
 pub fn run(synto: &Synto) -> anyhow::Result<()> {
     let mut terminal = ratatui::init();
     let _ = execute!(stdout(), EnableBracketedPaste, EnableMouseCapture);
@@ -135,20 +111,26 @@ fn handle_event(
     match action {
         Action::None => {}
         Action::Quit => return Ok(true),
-        Action::Attach(pane) => {
-            if !synto.mux.switch_to(&pane)? {
-                // Not inside tmux: hand the terminal to tmux until the user
-                // detaches, then come back to the dashboard.
+        Action::Attach(pane) => match synto.mux.jump(&pane, synto.config.tmux.status_line) {
+            Ok(Jump::Switched) => {}
+            Ok(Jump::Attach(mut command)) => {
+                // Hand the terminal to tmux until the user detaches, then
+                // come back to the dashboard.
                 let _ = execute!(stdout(), DisableBracketedPaste, DisableMouseCapture);
                 ratatui::restore();
-                let status = synto.mux.attach_command().status();
+                let status = command.status();
                 *terminal = ratatui::init();
                 let _ = execute!(stdout(), EnableBracketedPaste, EnableMouseCapture);
-                if let Err(err) = status {
-                    app.error(format!("tmux attach: {err}"));
+                match status {
+                    Ok(status) if !status.success() => {
+                        app.error(format!("tmux attach failed ({status})"))
+                    }
+                    Ok(_) => {}
+                    Err(err) => app.error(format!("tmux attach: {err}")),
                 }
             }
-        }
+            Err(err) => app.error(format!("jump: {err}")),
+        },
     }
     Ok(false)
 }
@@ -269,7 +251,7 @@ impl<'a> App<'a> {
             stats: HashMap::new(),
             prs: HashMap::new(),
             git: HashMap::new(),
-            back_keys: "your tmux prefix, then the dashboard's window number".to_owned(),
+            back_keys: "your tmux prefix, then d (L inside tmux)".to_owned(),
             loader: Loader::start(synto.reopen()?),
             told_selection: None,
             needs_draw: true,
@@ -558,7 +540,7 @@ impl<'a> App<'a> {
             KeyCode::Char('n') => {
                 let mut fields: [Input; 3] = Default::default();
                 fields[NewForm::AGENT] = Input::with(self.synto.config.default_agent.clone());
-                if let Some(repo) = launch_repo(self.synto) {
+                if let Some(repo) = launch_repo() {
                     fields[NewForm::REPO] = Input::with(repo.to_string_lossy());
                 }
                 self.mode = Mode::New(NewForm {
@@ -772,13 +754,9 @@ impl<'a> App<'a> {
     }
 }
 
-/// The git repository synto was last launched from, if any.
-fn launch_repo(synto: &Synto) -> Option<PathBuf> {
-    let dir = std::fs::read_to_string(synto.home.launch_dir())
-        .map(PathBuf::from)
-        .or_else(|_| std::env::current_dir())
-        .ok()?;
-    synto_core::worktree::repo_root(&dir).ok()
+/// The git repository this dashboard was started in, if any.
+fn launch_repo() -> Option<PathBuf> {
+    synto_core::worktree::repo_root(&std::env::current_dir().ok()?).ok()
 }
 
 fn expand_path(path: &str, cwd: &Path) -> PathBuf {

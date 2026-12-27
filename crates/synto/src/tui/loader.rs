@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 
 use synto_core::Synto;
 use synto_core::claude::{Activity, SessionStats, Subagent, TranscriptReader};
-use synto_core::ops::DASHBOARD_WINDOW;
 use synto_core::pr::PrRef;
 use synto_core::worktree::{self, Changes};
 use synto_mux::Mux;
@@ -188,6 +187,9 @@ struct State {
 impl State {
     fn new(synto: Synto, updates: Sender<Update>) -> Self {
         let trace = Trace::new(synto.home.root());
+        let own_pane = std::env::var("TMUX_PANE")
+            .ok()
+            .filter(|_| synto.mux.inside_this_server());
         State {
             synto,
             updates,
@@ -211,7 +213,7 @@ impl State {
             detail: DetailData::default(),
             repos_from: Vec::new(),
             last_error: None,
-            own_pane: std::env::var("TMUX_PANE").ok(),
+            own_pane,
             visible: true,
             back_keys: None,
             status_line: None,
@@ -267,15 +269,13 @@ impl State {
             if reconcile {
                 self.clock.reconciled = Some(Instant::now());
                 match self.synto.reconcile_panes() {
-                    Ok(panes) => {
+                    Ok(_) => {
                         self.last_error = None;
-                        // Outside synto's session (or tmux), assume visible.
-                        self.visible = self.own_pane.as_ref().is_none_or(|own| {
-                            panes
-                                .iter()
-                                .find(|pane| pane.pane == *own)
-                                .is_none_or(|pane| pane.visible)
-                        });
+                        // Outside tmux, assume visible.
+                        self.visible = self
+                            .own_pane
+                            .as_ref()
+                            .is_none_or(|own| self.synto.mux.pane_visible(own).unwrap_or(true));
                     }
                     Err(err) => sent &= self.error(format!("refresh: {err}")),
                 }
@@ -339,33 +339,28 @@ impl State {
         sent
     }
 
-    /// Learns the keys back to the dashboard and points synto's status line
-    /// at the `@synto` option [`State::update_status_line`] keeps current.
+    /// Learns the keys back to the dashboard, and starts keeping the
+    /// summary views show in their status line current.
     fn setup_tmux(&mut self) -> bool {
-        let Some(keys) = self.synto.mux.keys_to_window(DASHBOARD_WINDOW) else {
+        let Some(keys) = self.synto.mux.back_keys() else {
             return true;
         };
         self.back_keys = Some(keys.clone());
         if self.synto.config.tmux.status_line {
-            let mux = &self.synto.mux;
-            let ok = mux
-                .set_session_option("status-right", "#{@synto}")
-                .and_then(|()| mux.set_session_option("status-right-length", "120"))
-                .is_ok();
-            // Forces the first update.
-            self.status_line = ok.then(String::new);
+            // Never a real summary, so the first update always happens.
+            self.status_line = Some("\0".to_owned());
         }
         self.send(Update::BackKeys(keys))
     }
 
-    /// Sets `@synto` (shown in synto's status line) when the summary changed.
+    /// Sets the summary in synto's session and its views when it changed.
     fn update_status_line(&mut self) {
         let Some(current) = &self.status_line else {
             return;
         };
         let statuses: Vec<Status> = self.workers.iter().map(|worker| worker.status).collect();
-        let text = status_text(&statuses, self.back_keys.as_deref());
-        if *current != text && self.synto.mux.set_session_option("@synto", &text).is_ok() {
+        let text = status_text(&statuses);
+        if *current != text && self.synto.mux.set_status(&text).is_ok() {
             self.status_line = Some(text);
         }
     }
@@ -669,9 +664,10 @@ impl State {
     }
 }
 
-/// The tmux status line's summary: `◉ 2 need you · ● 3 running · ○ 1 idle │
-/// Ctrl-b 0 dashboard`, in tmux style markup.
-fn status_text(statuses: &[Status], back_keys: Option<&str>) -> String {
+/// The summary that starts a view's status line, before the key back:
+/// `◉ 2 need you · ● 3 running · ○ 1 idle │ `, in tmux style markup. Empty
+/// when nothing is live.
+fn status_text(statuses: &[Status]) -> String {
     let count = |wanted: &[Status]| {
         statuses
             .iter()
@@ -691,15 +687,10 @@ fn status_text(statuses: &[Status], back_keys: Option<&str>) -> String {
     if idle > 0 {
         parts.push(format!("○ {idle} idle"));
     }
-    let mut text = parts.join(" · ");
-    if let Some(keys) = back_keys {
-        if !text.is_empty() {
-            text.push_str(" │ ");
-        }
-        text.push_str(&format!("{keys} dashboard"));
+    if parts.is_empty() {
+        return String::new();
     }
-    text.push(' ');
-    text
+    format!("{} │ ", parts.join(" · "))
 }
 
 #[cfg(test)]
@@ -716,9 +707,9 @@ mod tests {
             Status::Exited,
         ];
         assert_eq!(
-            status_text(&statuses, Some("Ctrl-a 1")),
-            "#[fg=yellow,bold]◉ 1 need you#[default] · ● 2 running · ○ 1 idle │ Ctrl-a 1 dashboard "
+            status_text(&statuses),
+            "#[fg=yellow,bold]◉ 1 need you#[default] · ● 2 running · ○ 1 idle │ "
         );
-        assert_eq!(status_text(&[], Some("Ctrl-b 0")), "Ctrl-b 0 dashboard ");
+        assert_eq!(status_text(&[Status::Exited]), "");
     }
 }

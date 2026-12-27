@@ -50,8 +50,13 @@ synto
 
 That's it. Press `n`, type what the agent should do, press `enter`. synto names the worker from
 your prompt, gives it a git worktree of the repo you launched from (or a scratch dir if you
-clear the repo field), and starts the agent. `enter` on a worker jumps into it; your tmux prefix
-and the dashboard's window number (`Ctrl-b 0` by default; the footer shows yours) come back.
+clear the repo field), and starts the agent. `enter` on a worker jumps into it, and the footer
+shows the key back: `Ctrl-b d` (detach) from a plain terminal, `Ctrl-b L` (last session) when you
+ran `synto` inside tmux, with your own prefix.
+
+The dashboard runs in your terminal like any other program. Run `synto` in as many terminals as
+you like: each is its own dashboard over the same workers, and jumping to a worker in one never
+moves another. Quitting a dashboard leaves the agents running.
 
 | key     | action                                                                  |
 | ------- | ----------------------------------------------------------------------- |
@@ -72,7 +77,7 @@ and the dashboard's window number (`Ctrl-b 0` by default; the footer shows yours
 
 You don't need to know tmux: inside a worker's window, the tmux status line shows how many
 workers need you and the key back to the dashboard (turn it off with `status_line = false` under
-`[tmux]` in the config; it only changes synto's own session).
+`[tmux]` in the config; it only changes the views synto opens, never your own sessions).
 
 Status: `●` running · `◉` waiting for you · `○` idle · `◌` starting · `✓` exited · `✗` killed.
 `±N` after a worker means N files in its worktree have uncommitted changes; the detail pane's
@@ -162,9 +167,10 @@ you ── terminal app (iTerm, Ghostty) ── renders text, sends keys
 │ tmux server: keeps every program alive in the background,          │
 │ one PTY per window                                                 │
 │                                                                    │
-│  window 0  dash ───────────────► synto dashboard (TUI)             │
-│  window 1  survey-hnsw-1 ──────► claude   cwd: scratch dir         │
-│  window 2  rdb-tables-2 ───────► codex    cwd: git worktree        │
+│  session synto                                                     │
+│  window 0  survey-hnsw-1 ──────► claude   cwd: scratch dir         │
+│  window 1  rdb-tables-2 ───────► codex    cwd: git worktree        │
+│  sessions synto-<pid>-<n>: one view per jump, grouped with synto   │
 └──────────────▲──────────────────────────────────┬──────────────────┘
                │ tmux commands: new-window,       │ agents report status:
                │ capture-pane, send-keys,         │ Claude hooks / exit code
@@ -191,6 +197,9 @@ you ── terminal app (iTerm, Ghostty) ── renders text, sends keys
 - **tmux** is the engine: its server owns each agent's terminal (a PTY), so agents keep running
   when you close the dashboard or your terminal app, and synto can read their screens and type
   into them.
+- **Views**: jumping to a worker attaches (or, inside tmux, switches) your terminal to a
+  throwaway session grouped with `synto`. It shares the worker windows but has its own current
+  window, so terminals don't drag each other around, and tmux deletes it when you leave.
 - **synto** never sits between you and an agent. `synto-core` tells tmux what to do through
   `synto-mux`, and records status in SQLite through `synto-store`.
 - **The dashboard never waits on I/O.** A background loader thread does all the tmux, git,

@@ -10,7 +10,7 @@ mod tmux;
 use std::path::Path;
 use std::process::Command;
 
-pub use tmux::{MIN_TMUX_VERSION, Tmux};
+pub use tmux::{MIN_TMUX_VERSION, STATUS_OPTION, Tmux};
 
 #[derive(Debug, thiserror::Error)]
 pub enum MuxError {
@@ -58,9 +58,16 @@ pub struct PaneInfo {
     pub dead: bool,
     /// Foreground command currently running in the pane.
     pub current_command: String,
-    /// The pane's window is the current one of an attached session, so
-    /// someone may be looking at it.
-    pub visible: bool,
+}
+
+/// How [`Mux::jump`] takes the user to a pane.
+#[derive(Debug)]
+pub enum Jump {
+    /// The caller's own client was switched to the pane.
+    Switched,
+    /// Run this in the caller's terminal: it shows the pane until the user
+    /// detaches, then returns.
+    Attach(Command),
 }
 
 pub trait Mux {
@@ -83,12 +90,10 @@ pub trait Mux {
     /// Pastes `text` into the pane and presses Enter.
     fn send_text(&self, pane: &PaneRef, text: &str) -> Result<()>;
     fn kill(&self, pane: &PaneRef) -> Result<()>;
-    /// Makes the pane the active one in its window and session.
-    fn select(&self, pane: &PaneRef) -> Result<()>;
-    /// When synto itself runs inside this multiplexer, switches the current
-    /// client to the pane and returns `true`. Returns `false` otherwise; the
-    /// caller should then run [`Mux::attach_command`].
-    fn switch_to(&self, pane: &PaneRef) -> Result<bool>;
-    /// Command that attaches the user's terminal to synto's session.
-    fn attach_command(&self) -> Command;
+    /// Takes the user to the pane in a view of their own, so several
+    /// terminals can look at different panes at once. `status_line` puts
+    /// [`Mux::back_keys`] and the workers' summary in the view's status line.
+    fn jump(&self, pane: &PaneRef, status_line: bool) -> Result<Jump>;
+    /// The keys that leave a view [`Mux::jump`] opened, e.g. `Ctrl-b d`.
+    fn back_keys(&self) -> Option<String>;
 }

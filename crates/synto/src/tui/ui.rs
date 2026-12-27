@@ -539,7 +539,8 @@ Claude workers report status through hooks (or, if those never run, their
 transcript); other agents show running until they exit (the screen line shows when output last changed).
 
 Inside a worker's window, tmux's status line shows who needs you and the
-key back here ([tmux] status_line in config.toml).
+key back here ([tmux] status_line in config.toml). Every `synto` is its own
+dashboard over the same workers.
 
 CLI: synto new/ls/show/send/stop/resume/refresh/rm/path/wait/diff — see synto --help"
     );

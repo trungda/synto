@@ -104,9 +104,6 @@ enum Command {
     Diff { worker: String },
     /// List configured agents.
     Agents,
-    /// Run the dashboard in this terminal (no tmux session setup).
-    #[command(hide = true)]
-    Tui,
     /// Called by agent hooks; not for direct use.
     #[command(hide = true)]
     Hook {
@@ -161,7 +158,7 @@ fn main() {
 fn run(cli: Cli) -> anyhow::Result<()> {
     let synto = synto_core::Synto::open()?;
     let Some(command) = cli.command else {
-        return tui::launch(&synto);
+        return tui::run(&synto);
     };
     match command {
         Command::New(args) => cli::new(&synto, args),
@@ -191,7 +188,6 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Wait { workers, timeout } => cli::wait(&synto, &workers, timeout),
         Command::Diff { worker } => cli::diff(&synto, &worker),
         Command::Agents => cli::agents(&synto),
-        Command::Tui => tui::run(&synto),
         Command::Hook { .. } => unreachable!("handled before opening synto"),
     }
 }

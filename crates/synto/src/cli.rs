@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use synto_core::ops::{RefreshOptions, RemoveOptions, worker_from_env};
 use synto_core::{NewWorkerRequest, Synto, claude};
-use synto_mux::Mux;
+use synto_mux::{Jump, Mux};
 use synto_store::Status;
 
 use crate::view::{age, glyph, tree, worker_json};
@@ -249,8 +249,8 @@ pub fn attach(synto: &Synto, key: &str) -> anyhow::Result<()> {
             worker.handle, worker.handle
         )
     })?;
-    if !synto.mux.switch_to(&pane)? {
-        let status = synto.mux.attach_command().status()?;
+    if let Jump::Attach(mut command) = synto.mux.jump(&pane, synto.config.tmux.status_line)? {
+        let status = command.status()?;
         if !status.success() {
             bail!("tmux attach failed ({status})");
         }

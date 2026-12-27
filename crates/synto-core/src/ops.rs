@@ -25,18 +25,6 @@ pub fn worker_from_env() -> Option<String> {
     std::env::var(WORKER_ENV).ok()
 }
 
-/// tmux window that runs the dashboard.
-pub const DASHBOARD_WINDOW: &str = "dash";
-
-/// Shell command that runs the dashboard against synto home `root`.
-pub fn dashboard_command(exe: &Path, root: &Path) -> String {
-    format!(
-        "SYNTO_HOME={} {} tui",
-        quote(&root.to_string_lossy()),
-        quote(&exe.to_string_lossy())
-    )
-}
-
 const PROMPT_FILE: &str = "prompt.md";
 const SYSTEM_PROMPT_FILE: &str = "system-prompt.md";
 /// First prompt of the fresh conversation a refresh starts.
@@ -124,8 +112,7 @@ impl Synto<Tmux> {
         let exe = std::env::current_exe()
             .and_then(|exe| exe.canonicalize())
             .context(|| "locate the synto binary".to_owned())?;
-        let mux = Tmux::new(config.tmux.socket.clone(), config.tmux.session.clone())
-            .with_first_window(DASHBOARD_WINDOW, dashboard_command(&exe, home.root()));
+        let mux = Tmux::new(config.tmux.socket.clone(), config.tmux.session.clone());
         Ok(Synto::with_parts(home, config, store, mux, exe))
     }
 
@@ -1163,7 +1150,7 @@ mod tests {
     use std::cell::RefCell;
     use std::process::Command;
 
-    use synto_mux::MuxError;
+    use synto_mux::{Jump, MuxError};
 
     use super::*;
     use crate::config::{DEFAULT_CONFIG, EditorConfig};
@@ -1206,7 +1193,6 @@ mod tests {
                 pane: pane.pane.clone(),
                 dead: false,
                 current_command: "agent".to_owned(),
-                visible: false,
             });
             Ok(pane)
         }
@@ -1256,16 +1242,12 @@ mod tests {
             Ok(())
         }
 
-        fn select(&self, _pane: &PaneRef) -> synto_mux::Result<()> {
-            Ok(())
+        fn jump(&self, _pane: &PaneRef, _status_line: bool) -> synto_mux::Result<Jump> {
+            Ok(Jump::Switched)
         }
 
-        fn switch_to(&self, _pane: &PaneRef) -> synto_mux::Result<bool> {
-            Ok(true)
-        }
-
-        fn attach_command(&self) -> Command {
-            Command::new("true")
+        fn back_keys(&self) -> Option<String> {
+            None
         }
     }
 
@@ -1970,7 +1952,6 @@ mod tests {
                 pane: old.tmux_pane.clone().unwrap(),
                 dead: false,
                 current_command: "synto".to_owned(),
-                visible: false,
             });
         }
         f.synto.reconcile().unwrap();
