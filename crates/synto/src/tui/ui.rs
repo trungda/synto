@@ -44,7 +44,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App<'_>) {
                 area,
             );
         }
-        Mode::Help => draw_help(frame),
+        Mode::Help => draw_help(frame, &app.back_keys),
         _ => {}
     }
 }
@@ -418,9 +418,10 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App<'_>) {
         _ => match &app.message {
             Some((text, true)) => Line::from(format!(" {text}")).red(),
             Some((text, false)) => Line::from(format!(" {text}")).green(),
-            None => Line::from(
-                " enter jump · o editor · n new · m message · e rename · r refresh/resume · x stop · d diff · D remove · ? help · q quit",
-            )
+            None => Line::from(format!(
+                " enter jump ({} back) · s shell · o editor · n new · m message · e rename · r refresh/resume · x stop · d diff · D remove · ? help · q quit",
+                app.back_keys
+            ))
             .dark_gray(),
         },
     };
@@ -496,14 +497,15 @@ fn describe_changes(changes: &Changes) -> String {
     parts.join(" · ")
 }
 
-fn draw_help(frame: &mut Frame<'_>) {
+fn draw_help(frame: &mut Frame<'_>, back_keys: &str) {
     let area = centered(frame.area(), 70, 70);
     frame.render_widget(Clear, area);
-    let text = "\
-enter   jump to the worker's window (Ctrl-b 0 comes back here)
+    let text = format!(
+        "\
+enter   jump to the worker's window ({back_keys} comes back here)
 n       start a new worker: type what the agent should do, press enter
 s       shell in the repo the agent last worked in, in a window next to the
-        agent's (Ctrl-b 0 comes back; s again returns to the same shell)
+        agent's ({back_keys} comes back; s again returns to the same shell)
 o       open the repo the agent last worked in with your editor
         ([editor] in config.toml; default $VISUAL / $EDITOR / code)
 m       type a message into the agent (paste works, multi-line ok)
@@ -527,7 +529,11 @@ Statuses: ● running  ◉ waiting for you  ○ idle  ◌ starting  ✓ exited  
 Claude workers report status through hooks (or, if those never run, their
 transcript); other agents show running until they exit (the screen line shows when output last changed).
 
-CLI: synto new/ls/show/send/stop/resume/refresh/rm/path/wait/diff — see synto --help";
+Inside a worker's window, tmux's status line shows who needs you and the
+key back here ([tmux] status_line in config.toml).
+
+CLI: synto new/ls/show/send/stop/resume/refresh/rm/path/wait/diff — see synto --help"
+    );
     frame.render_widget(
         Paragraph::new(text).block(
             Block::bordered()

@@ -245,6 +245,9 @@ pub struct App<'a> {
     pub prs: HashMap<i64, Vec<Pr>>,
     /// Git state of each worker's worktree.
     pub git: HashMap<i64, Changes>,
+    /// The keys back to the dashboard from a worker's window, with the
+    /// user's tmux prefix and window numbering.
+    pub back_keys: String,
     loader: Loader,
     /// The selection the loader was last told about.
     told_selection: Option<Option<i64>>,
@@ -266,6 +269,7 @@ impl<'a> App<'a> {
             stats: HashMap::new(),
             prs: HashMap::new(),
             git: HashMap::new(),
+            back_keys: "your tmux prefix, then the dashboard's window number".to_owned(),
             loader: Loader::start(synto.reopen()?),
             told_selection: None,
             needs_draw: true,
@@ -307,6 +311,7 @@ impl<'a> App<'a> {
             Update::Stats(stats) => self.stats = stats,
             Update::Prs(prs) => self.prs = prs,
             Update::Git(git) => self.git = git,
+            Update::BackKeys(keys) => self.back_keys = keys,
             Update::Detail(data) => self.set_detail(*data),
             Update::Error(text) => self.error(text),
         }

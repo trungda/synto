@@ -19,13 +19,13 @@ synto
 
 That's it. Press `n`, type what the agent should do, press `enter`. synto names the worker from
 your prompt, gives it a git worktree of the repo you launched from (or a scratch dir if you
-clear the repo field), and starts the agent. `enter` on a worker jumps into it; `Ctrl-b 0` comes
-back to the dashboard.
+clear the repo field), and starts the agent. `enter` on a worker jumps into it; your tmux prefix
+and the dashboard's window number (`Ctrl-b 0` by default; the footer shows yours) come back.
 
 | key     | action                                                                  |
 | ------- | ----------------------------------------------------------------------- |
 | `n`     | new worker: prompt (required), agent and repo (pre-filled)              |
-| `enter` | jump to the worker's window (`Ctrl-b 0` returns)                        |
+| `enter` | jump to the worker's window (the footer shows the key back)             |
 | `s`     | shell in the repo the agent last worked in, next to the agent's window  |
 | `o`     | open the repo the agent last worked in, in your editor (see below)      |
 | `m`     | type a message into the agent (paste and multi-line work)               |
@@ -38,6 +38,10 @@ back to the dashboard.
 | `a`     | show / hide stopped workers                                             |
 | `PgUp`  | scroll the screen pane back (`PgDn`, `Ctrl-u`/`Ctrl-d`, mouse wheel)    |
 | `j` `k` | move · `g` `G` top / bottom · `?` help · `q` quit (agents keep running) |
+
+You don't need to know tmux: inside a worker's window, the tmux status line shows how many
+workers need you and the key back to the dashboard (turn it off with `status_line = false` under
+`[tmux]` in the config; it only changes synto's own session).
 
 Status: `●` running · `◉` waiting for you · `○` idle · `◌` starting · `✓` exited · `✗` killed.
 `±N` after a worker means N files in its worktree have uncommitted changes; the detail pane's
@@ -52,7 +56,7 @@ The detail pane shows the selected worker's share.
 
 To poke at a worktree yourself (`git status`, `git diff`, `git commit`, tests), press `s`: a
 shell opens in a tmux window next to the agent's (`sh/<handle>`), in the repo the agent last worked
-in. `Ctrl-b 0` comes back; `s` again returns to the same shell.
+in. The key back is the same as from any worker; `s` again returns to the same shell.
 
 Agents don't always stay in their worktree: Claude can `cd` into other checkouts. The detail
 pane's `repos` lists every git repository the agent worked in (from its transcript), most recent

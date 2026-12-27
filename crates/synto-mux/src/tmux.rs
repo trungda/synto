@@ -136,6 +136,33 @@ impl Tmux {
         Ok(())
     }
 
+    /// The keys that select window `name` of synto's session with the user's
+    /// own tmux settings (prefix, `base-index`), e.g. `Ctrl-a 1`. `None` when
+    /// it has no such window or no single key reaches it.
+    pub fn keys_to_window(&self, name: &str) -> Option<String> {
+        let prefix = self.run(&["show-options", "-gv", "prefix"]).ok()?;
+        let windows = self
+            .run(&[
+                "list-windows",
+                "-t",
+                &self.session_target(),
+                "-F",
+                "#{window_index} #{window_name}",
+            ])
+            .ok()?;
+        let index = windows.lines().find_map(|line| {
+            let (index, window) = line.split_once(' ')?;
+            (window == name).then_some(index)
+        })?;
+        window_keys(prefix.trim(), index)
+    }
+
+    /// Sets a tmux option on synto's session only.
+    pub fn set_session_option(&self, option: &str, value: &str) -> Result<()> {
+        self.run(&["set-option", "-t", &self.session_target(), option, value])
+            .map(drop)
+    }
+
     /// Whether synto is itself running inside a client of this tmux server.
     fn inside_this_server(&self) -> bool {
         let Ok(tmux) = std::env::var("TMUX") else {
@@ -443,6 +470,22 @@ fn describe(args: &[&str]) -> String {
     format!("tmux {}", args.first().copied().unwrap_or_default())
 }
 
+/// `prefix` (tmux notation, `C-a`) then the window's index, readably:
+/// `Ctrl-a 1`. Only single-digit indexes have a key of their own.
+fn window_keys(prefix: &str, index: &str) -> Option<String> {
+    if prefix.is_empty() || prefix == "None" || index.len() != 1 {
+        return None;
+    }
+    let prefix = if let Some(key) = prefix.strip_prefix("C-") {
+        format!("Ctrl-{key}")
+    } else if let Some(key) = prefix.strip_prefix("M-") {
+        format!("Alt-{key}")
+    } else {
+        prefix.to_owned()
+    };
+    Some(format!("{prefix} {index}"))
+}
+
 /// `#{window_id} #{pane_id} #{pane_dead} <visible> #{pane_current_command}`.
 fn parse_pane_info(line: &str) -> Option<PaneInfo> {
     let mut parts = line.splitn(5, ' ');
@@ -668,5 +711,37 @@ mod tests {
         let other = tmux.ensure_window("other window", "cat").unwrap();
         assert_ne!(other, first);
         assert_eq!(tmux.ensure_window("other window", "cat").unwrap(), other);
+    }
+
+    #[test]
+    fn window_keys_follow_the_users_settings() {
+        assert_eq!(window_keys("C-b", "0").as_deref(), Some("Ctrl-b 0"));
+        assert_eq!(window_keys("C-a", "1").as_deref(), Some("Ctrl-a 1"));
+        assert_eq!(window_keys("M-Space", "1").as_deref(), Some("Alt-Space 1"));
+        assert_eq!(window_keys("None", "0"), None);
+        assert_eq!(window_keys("C-b", "12"), None);
+    }
+
+    #[test]
+    fn keys_and_session_options() {
+        let Some(server) = server("keys") else {
+            return;
+        };
+        let tmux = &server.0;
+        tmux.ensure_window("dash", "cat").unwrap();
+        let keys = tmux.keys_to_window("dash").unwrap();
+        assert!(keys.ends_with(" 0") || keys.ends_with(" 1"), "{keys}");
+        assert_eq!(tmux.keys_to_window("missing"), None);
+        tmux.set_session_option("@synto", "hello").unwrap();
+        let shown = tmux
+            .run(&[
+                "display-message",
+                "-p",
+                "-t",
+                &tmux.session_target(),
+                "#{@synto}",
+            ])
+            .unwrap();
+        assert_eq!(shown.trim(), "hello");
     }
 }

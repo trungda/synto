@@ -15,10 +15,11 @@ use std::time::{Duration, Instant};
 
 use synto_core::Synto;
 use synto_core::claude::{Activity, SessionStats, Subagent, TranscriptReader};
+use synto_core::ops::DASHBOARD_WINDOW;
 use synto_core::pr::PrRef;
 use synto_core::worktree::{self, Changes};
 use synto_mux::Mux;
-use synto_store::{Event as WorkerEvent, Pr, Worker};
+use synto_store::{Event as WorkerEvent, Pr, Status, Worker};
 
 use super::Repo;
 use super::prs::{Job, PrWatcher};
@@ -77,6 +78,8 @@ pub enum Update {
     /// Git state of each worker's worktree.
     Git(HashMap<i64, Changes>),
     Detail(Box<DetailData>),
+    /// The keys that bring the user back to the dashboard (`Ctrl-a 1`).
+    BackKeys(String),
     Error(String),
 }
 
@@ -175,6 +178,10 @@ struct State {
     /// visible at the last reconcile.
     own_pane: Option<String>,
     visible: bool,
+    /// The keys back to the dashboard, once tmux told us.
+    back_keys: Option<String>,
+    /// What synto's tmux status line was last set to (`None`: not managed).
+    status_line: Option<String>,
     trace: Trace,
 }
 
@@ -206,6 +213,8 @@ impl State {
             last_error: None,
             own_pane: std::env::var("TMUX_PANE").ok(),
             visible: true,
+            back_keys: None,
+            status_line: None,
             trace,
         }
     }
@@ -252,6 +261,9 @@ impl State {
         let mut sent = true;
 
         if reconcile || db_changed {
+            if reconcile && self.back_keys.is_none() {
+                sent &= self.setup_tmux();
+            }
             if reconcile {
                 self.clock.reconciled = Some(Instant::now());
                 match self.synto.reconcile_panes() {
@@ -276,6 +288,7 @@ impl State {
                 Ok(_) => {}
                 Err(err) => sent &= self.error(format!("refresh: {err}")),
             }
+            self.update_status_line();
             self.trace.mark("workers");
         }
 
@@ -324,6 +337,37 @@ impl State {
         self.start_pr_lookup(prs_changed);
         self.trace.end("cycle");
         sent
+    }
+
+    /// Learns the keys back to the dashboard and points synto's status line
+    /// at the `@synto` option [`State::update_status_line`] keeps current.
+    fn setup_tmux(&mut self) -> bool {
+        let Some(keys) = self.synto.mux.keys_to_window(DASHBOARD_WINDOW) else {
+            return true;
+        };
+        self.back_keys = Some(keys.clone());
+        if self.synto.config.tmux.status_line {
+            let mux = &self.synto.mux;
+            let ok = mux
+                .set_session_option("status-right", "#{@synto}")
+                .and_then(|()| mux.set_session_option("status-right-length", "120"))
+                .is_ok();
+            // Forces the first update.
+            self.status_line = ok.then(String::new);
+        }
+        self.send(Update::BackKeys(keys))
+    }
+
+    /// Sets `@synto` (shown in synto's status line) when the summary changed.
+    fn update_status_line(&mut self) {
+        let Some(current) = &self.status_line else {
+            return;
+        };
+        let statuses: Vec<Status> = self.workers.iter().map(|worker| worker.status).collect();
+        let text = status_text(&statuses, self.back_keys.as_deref());
+        if *current != text && self.synto.mux.set_session_option("@synto", &text).is_ok() {
+            self.status_line = Some(text);
+        }
     }
 
     fn send(&self, update: Update) -> bool {
@@ -622,5 +666,59 @@ impl State {
             });
         }
         repos
+    }
+}
+
+/// The tmux status line's summary: `◉ 2 need you · ● 3 running · ○ 1 idle │
+/// Ctrl-b 0 dashboard`, in tmux style markup.
+fn status_text(statuses: &[Status], back_keys: Option<&str>) -> String {
+    let count = |wanted: &[Status]| {
+        statuses
+            .iter()
+            .filter(|status| wanted.contains(status))
+            .count()
+    };
+    let mut parts = Vec::new();
+    let waiting = count(&[Status::Waiting]);
+    if waiting > 0 {
+        parts.push(format!("#[fg=yellow,bold]◉ {waiting} need you#[default]"));
+    }
+    let running = count(&[Status::Running, Status::Starting]);
+    if running > 0 {
+        parts.push(format!("● {running} running"));
+    }
+    let idle = count(&[Status::Idle]);
+    if idle > 0 {
+        parts.push(format!("○ {idle} idle"));
+    }
+    let mut text = parts.join(" · ");
+    if let Some(keys) = back_keys {
+        if !text.is_empty() {
+            text.push_str(" │ ");
+        }
+        text.push_str(&format!("{keys} dashboard"));
+    }
+    text.push(' ');
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_text_counts_what_needs_attention() {
+        let statuses = [
+            Status::Waiting,
+            Status::Running,
+            Status::Starting,
+            Status::Idle,
+            Status::Exited,
+        ];
+        assert_eq!(
+            status_text(&statuses, Some("Ctrl-a 1")),
+            "#[fg=yellow,bold]◉ 1 need you#[default] · ● 2 running · ○ 1 idle │ Ctrl-a 1 dashboard "
+        );
+        assert_eq!(status_text(&[], Some("Ctrl-b 0")), "Ctrl-b 0 dashboard ");
     }
 }
