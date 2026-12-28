@@ -59,6 +59,7 @@ running; `synto attach [NAME]` reopens a session, and `synto ls` lists them all.
 | `d`     | diff of the worker's worktree since it started                           |
 | `D`     | remove: terminal, worktree, worker dir, history (`F` forces)             |
 | `a`     | show / hide stopped workers                                              |
+| drag    | select text in the screen pane; releasing the button copies it            |
 | `j` `k` | move · `g` `G` top / bottom · `?` help · `q` quit (workers keep running) |
 
 Status: `●` running · `◉` waiting for you · `○` idle · `◌` starting · `✓` exited · `✗` killed.

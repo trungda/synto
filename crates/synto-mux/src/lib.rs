@@ -105,6 +105,9 @@ pub trait Mux {
     /// Pastes `text` into the terminal and presses Enter.
     fn send_text(&self, term: &TermRef, text: &str) -> Result<()>;
     fn kill(&self, term: &TermRef) -> Result<()>;
+    /// For a dashboard program: puts `text` on the clipboard of the person
+    /// looking at it.
+    fn copy(&self, text: &str) -> Result<()>;
 
     /// Starts a dashboard: a place of its own where one person looks at
     /// terminals, running `command(name)` (the dashboard program) and in

@@ -1325,6 +1325,10 @@ mod tests {
             Ok(())
         }
 
+        fn copy(&self, _text: &str) -> synto_mux::Result<()> {
+            Ok(())
+        }
+
         fn new_dashboard(
             &self,
             _dir: &Path,

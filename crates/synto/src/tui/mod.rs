@@ -4,20 +4,23 @@
 mod input;
 mod loader;
 mod prs;
+mod select;
 mod ui;
 
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::stdout;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::crossterm::execute;
+use ratatui::layout::Rect;
 use synto_core::claude::{Activity, SessionStats, Subagent, Usage};
 use synto_core::config::AgentKind;
 use synto_core::ops::{Opened, RemoveOptions};
@@ -29,6 +32,7 @@ use synto_store::{Event as WorkerEvent, Pr, SessionInfo, Worker};
 
 use self::input::Input;
 use self::loader::{DetailData, Loader, Update};
+use self::select::{Pos, Selection};
 use crate::trace::Trace;
 use crate::view::tree;
 
@@ -233,15 +237,43 @@ pub struct Detail {
     /// Lines scrolled up from the bottom of the screen pane; 0 follows the
     /// live screen.
     pub scroll: usize,
-    /// The screen as it was when scrolling started, so the text stays put
-    /// while the agent keeps printing.
+    /// The screen as it was when scrolling or selecting started, so the text
+    /// stays put while the agent keeps printing.
     pub frozen: Option<String>,
-    /// Inner height of the screen pane at the last draw, for paging.
-    pub screen_height: Cell<usize>,
+    /// Text being selected with the mouse, until the button is released.
+    pub selection: Option<Selection>,
+    /// Inside of the screen pane at the last draw, for paging and the mouse.
+    pub screen_area: Cell<Rect>,
     pub activity: Activity,
     pub subagents: Vec<Subagent>,
     pub repos: Vec<Repo>,
     pub events: Vec<WorkerEvent>,
+}
+
+impl Detail {
+    /// The text in the screen pane: the live screen, or the frozen one.
+    pub fn shown(&self) -> Option<&String> {
+        self.frozen.as_ref().or(self.screen.as_ref())
+    }
+
+    /// The lines of a `total`-line screen that fit the pane.
+    pub fn visible_lines(&self, total: usize) -> Range<usize> {
+        let end = total.saturating_sub(self.scroll);
+        end.saturating_sub(self.screen_area.get().height.into())..end
+    }
+
+    /// The screen text's position under a terminal cell; cells outside the
+    /// text give the nearest one. `None` if there is no text.
+    fn position(&self, column: u16, row: u16) -> Option<Pos> {
+        let area = self.screen_area.get();
+        let visible = self.visible_lines(self.shown()?.lines().count());
+        let last = visible.end.checked_sub(1)?;
+        let line = visible.start + usize::from(row.saturating_sub(area.y));
+        if line > last {
+            return Some((last, usize::MAX));
+        }
+        Some((line, column.saturating_sub(area.x).into()))
+    }
 }
 
 pub struct App<'a> {
@@ -465,12 +497,69 @@ impl<'a> App<'a> {
 
     fn on_mouse(&mut self, mouse: MouseEvent) {
         if !matches!(self.mode, Mode::Normal) {
+            self.end_selection();
             return;
         }
         match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.end_selection();
+                let area = self.detail.screen_area.get();
+                if area.contains((mouse.column, mouse.row).into())
+                    && let Some(at) = self.detail.position(mouse.column, mouse.row)
+                {
+                    let detail = &mut self.detail;
+                    detail.selection = Some(Selection::new(at));
+                    if detail.frozen.is_none() {
+                        detail.frozen = detail.screen.clone();
+                    }
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.detail.selection.is_some() => {
+                // Past the top or bottom edge, scroll to reach more text.
+                let area = self.detail.screen_area.get();
+                if mouse.row < area.y {
+                    self.scroll_screen(1);
+                } else if mouse.row >= area.bottom() {
+                    self.scroll_screen(-1);
+                }
+                let at = self.detail.position(mouse.column, mouse.row);
+                if let (Some(selection), Some(at)) = (&mut self.detail.selection, at) {
+                    selection.extend(at);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => self.copy_selection(),
             MouseEventKind::ScrollUp => self.scroll_screen(WHEEL_LINES as isize),
             MouseEventKind::ScrollDown => self.scroll_screen(-(WHEEL_LINES as isize)),
             _ => {}
+        }
+    }
+
+    /// Copies the selected text, if any, and drops the selection.
+    fn copy_selection(&mut self) {
+        let detail = &self.detail;
+        let text = match (&detail.selection, &detail.frozen) {
+            (Some(selection), Some(screen)) => selection.text(screen),
+            _ => String::new(),
+        };
+        self.end_selection();
+        if text.trim().is_empty() {
+            return;
+        }
+        match self.synto.mux.copy(&text) {
+            Ok(()) => match text.lines().count() {
+                1 => self.info("copied 1 line"),
+                n => self.info(format!("copied {n} lines")),
+            },
+            Err(err) => self.error(format!("copy: {err}")),
+        }
+    }
+
+    /// Drops the selection; the pane follows the live screen again unless
+    /// it is scrolled.
+    fn end_selection(&mut self) {
+        self.detail.selection = None;
+        if self.detail.scroll == 0 {
+            self.detail.frozen = None;
         }
     }
 
@@ -479,15 +568,15 @@ impl<'a> App<'a> {
     /// bottom.
     fn scroll_screen(&mut self, delta: isize) {
         let detail = &mut self.detail;
-        let Some(screen) = detail.frozen.as_ref().or(detail.screen.as_ref()) else {
+        let Some(screen) = detail.shown() else {
             return;
         };
         let max = screen
             .lines()
             .count()
-            .saturating_sub(detail.screen_height.get());
+            .saturating_sub(usize::from(detail.screen_area.get().height));
         detail.scroll = detail.scroll.saturating_add_signed(delta).min(max);
-        if detail.scroll == 0 {
+        if detail.scroll == 0 && detail.selection.is_none() {
             detail.frozen = None;
         } else if detail.frozen.is_none() {
             detail.frozen = detail.screen.clone();
@@ -552,7 +641,7 @@ impl<'a> App<'a> {
     }
 
     fn screen_page(&self) -> usize {
-        self.detail.screen_height.get().max(2) - 1
+        usize::from(self.detail.screen_area.get().height).max(2) - 1
     }
 
     fn on_normal_key(&mut self, key: KeyEvent) -> Action {

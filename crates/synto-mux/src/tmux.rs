@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -374,6 +375,38 @@ impl Mux for Tmux {
         Ok(())
     }
 
+    /// Through tmux rather than an escape sequence from the dashboard: with
+    /// tmux's default `set-clipboard external`, only tmux itself may set the
+    /// terminal's clipboard (`-w`). The text is also tmux's newest paste
+    /// buffer. It goes over stdin, as tmux limits the length of arguments.
+    fn copy(&self, text: &str) -> Result<()> {
+        let args = ["load-buffer", "-w", "-"];
+        let spawn_error = |source| MuxError::Spawn {
+            cmd: describe(&args),
+            source,
+        };
+        let mut child = self
+            .command()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(spawn_error)?;
+        if let Some(mut stdin) = child.stdin.take() {
+            // If tmux gave up early, its exit status says why.
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let output = child.wait_with_output().map_err(spawn_error)?;
+        if !output.status.success() {
+            return Err(MuxError::Failed {
+                cmd: describe(&args),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     /// A tmux session of its own (`synto-dash-<pid>`), with the dashboard in
     /// its first window. The workers' windows are linked in next to it
     /// ([`Mux::sync_dashboard`]): a window can be in several sessions, so
@@ -719,6 +752,18 @@ mod tests {
         }
         let socket = format!("synto-test-{name}-{}", std::process::id());
         Some(TestServer(Tmux::new(Some(socket), "synto-test")))
+    }
+
+    #[test]
+    fn copied_text_becomes_the_newest_buffer() {
+        let Some(server) = server("copy") else {
+            return;
+        };
+        server.0.run(&["new-session", "-d", "-s", "x"]).unwrap();
+        // Longer than a tmux command may be.
+        let text = "-b `x` $HOME; 日本\n".repeat(2000);
+        server.0.copy(&text).unwrap();
+        assert_eq!(server.0.run(&["show-buffer"]).unwrap(), text);
     }
 
     fn wait_for(mut cond: impl FnMut() -> bool) -> bool {

@@ -387,14 +387,17 @@ fn draw_detail(frame: &mut Frame<'_>, area: Rect, app: &App<'_>) {
     } else {
         Block::bordered().title(" screen ")
     };
-    let inner_height = screen.height.saturating_sub(2) as usize;
-    detail.screen_height.set(inner_height);
-    let body = match detail.frozen.as_ref().or(detail.screen.as_ref()) {
+    detail.screen_area.set(block.inner(screen));
+    let body = match detail.shown() {
         Some(screen) => {
             let all: Vec<&str> = screen.lines().collect();
-            let end = all.len().saturating_sub(detail.scroll);
-            let start = end.saturating_sub(inner_height);
-            Text::from(all[start..end].join("\n"))
+            detail
+                .visible_lines(all.len())
+                .map(|i| match &detail.selection {
+                    Some(selection) => selection.highlight(i, all[i]),
+                    None => Line::raw(all[i]),
+                })
+                .collect()
         }
         None if detail.loaded => Text::styled(
             "no pane — r to resume, D to remove",
@@ -549,6 +552,7 @@ a       show / hide finished workers
 j k     move · g G top / bottom
 PgUp    scroll the screen pane back (also PgDn, Ctrl-u/d, mouse wheel);
         it pauses while scrolled and follows live again at the bottom
+drag    select text in the screen pane; releasing the button copies it
 In text boxes: ←/→ move, Option-←/→ by word, Home/End or Ctrl-A/E, Ctrl-W/U/K delete.
 q       quit (agents keep running)
 
