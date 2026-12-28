@@ -19,6 +19,10 @@ backend = "tmux"
 # Show worker statuses and the key back to the dashboard in the dashboard's
 # status line (synto's own only; your other tmux sessions are untouched).
 status_line = true
+# One key, no prefix, that goes back to the dashboard from a worker
+# ("F12", "C-]" for Ctrl-], "M-q" for Alt-q). It only acts inside synto's
+# dashboards; elsewhere the key works as before. "" turns it off.
+back_key = "F12"
 
 [tmux]
 # Every worker is a window in this tmux session.
@@ -94,6 +98,9 @@ pub struct Config {
     /// dashboard's status line.
     #[serde(default = "default_true")]
     pub status_line: bool,
+    /// One key back to the dashboard from a worker (empty: none).
+    #[serde(default = "default_back_key")]
+    pub back_key: String,
     /// Settings of the `tmux` backend.
     #[serde(default)]
     pub tmux: TmuxConfig,
@@ -292,6 +299,10 @@ impl Config {
 
 fn default_agent() -> String {
     "claude".to_owned()
+}
+
+fn default_back_key() -> String {
+    "F12".to_owned()
 }
 
 fn default_backend() -> String {

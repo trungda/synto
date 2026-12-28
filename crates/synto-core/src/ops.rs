@@ -124,10 +124,10 @@ fn backend(config: &Config) -> Result<Tmux> {
     match config.backend.as_str() {
         "tmux" => {
             Tmux::check_installed()?;
-            Ok(Tmux::new(
-                config.tmux.socket.clone(),
-                config.tmux.session.clone(),
-            ))
+            Ok(
+                Tmux::new(config.tmux.socket.clone(), config.tmux.session.clone())
+                    .with_back_key(Some(config.back_key.clone())),
+            )
         }
         other => Err(Error::Invalid(format!(
             "unknown backend `{other}` in config.toml (available: tmux)"

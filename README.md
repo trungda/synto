@@ -52,7 +52,8 @@ synto attach    # (or `synto a`) back to the last session you used
 That's it. Press `n`, type what the agent should do, press `enter`. synto names the worker from
 your prompt, gives it a git worktree of the repo you launched from (or a scratch dir if you
 clear the repo field), and starts the agent. `enter` on a worker jumps into its window, and
-`Ctrl-b 0` (with your own prefix) brings the dashboard back.
+`F12` brings the dashboard back (`back_key` in the config; it only acts inside synto, so `F12`
+keeps working as usual in your other tmux sessions).
 
 Like tmux, synto groups workers in **sessions**. `synto` always opens a dashboard on a new, empty
 session; its first worker brings it into being, named `0`, `1`, ... Quitting the dashboard or

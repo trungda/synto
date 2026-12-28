@@ -46,6 +46,9 @@ pub struct Tmux {
     /// `-L` socket name; `None` uses the default tmux server.
     socket: Option<String>,
     session: String,
+    /// Key (tmux notation, e.g. `F12`) that goes back to the dashboard from
+    /// any of its windows, without the prefix.
+    back_key: Option<String>,
 }
 
 impl Tmux {
@@ -53,7 +56,39 @@ impl Tmux {
         Tmux {
             socket,
             session: session.into(),
+            back_key: None,
         }
+    }
+
+    /// Binds `key` (tmux notation: `F12`, `C-]`, `M-q`) to go back to the
+    /// dashboard. The binding is the server's, but it only acts inside
+    /// synto's dashboards: anywhere else the key reaches the program as if
+    /// unbound.
+    pub fn with_back_key(mut self, key: Option<String>) -> Self {
+        self.back_key = key.filter(|key| !key.trim().is_empty());
+        self
+    }
+
+    /// (Re)binds [`Tmux::with_back_key`]'s key. Idempotent; done whenever a
+    /// dashboard starts, so a restarted server gets it back.
+    fn bind_back_key(&self) -> Result<()> {
+        let Some(key) = &self.back_key else {
+            return Ok(());
+        };
+        // The dashboard is each dashboard session's first window (`^`).
+        let ours = format!("#{{m:{}-dash-*,#{{session_name}}}}", self.session);
+        let pass = format!("send-keys {key}");
+        self.run(&[
+            "bind-key",
+            "-n",
+            key,
+            "if-shell",
+            "-F",
+            &ours,
+            "select-window -t :^",
+            &pass,
+        ])?;
+        Ok(())
     }
 
     /// Fails with an install hint if tmux is missing or older than
@@ -384,12 +419,20 @@ impl Mux for Tmux {
             "#{pane_id}",
             &program,
         ])?;
+        // After the session: on a fresh server there is nothing to bind on
+        // before it.
+        self.bind_back_key()?;
         let target = format!("={name}:");
         // The default shows the session's generated name.
         let left = format!("[{}] ", self.session);
         self.run(&["set-option", "-t", &target, "status-left", &left])?;
         if status_line {
-            let keys = self.keys_to(output.trim()).unwrap_or_default();
+            let keys = self
+                .back_key
+                .as_deref()
+                .map(readable_key)
+                .or_else(|| self.keys_to(output.trim()))
+                .unwrap_or_default();
             let right = format!("#{{{STATUS_OPTION}}}{keys} dashboard ");
             self.run(&["set-option", "-t", &target, "status-right", &right])?;
             self.run(&["set-option", "-t", &target, "status-right-length", "120"])?;
@@ -454,7 +497,11 @@ impl Mux for Tmux {
     }
 
     fn back_keys(&self) -> Option<String> {
-        self.keys_to(&self.own_pane()?)
+        let own = self.own_pane()?;
+        match &self.back_key {
+            Some(key) => Some(readable_key(key)),
+            None => self.keys_to(&own),
+        }
     }
 
     fn dashboard_visible(&self) -> Option<bool> {
@@ -618,14 +665,18 @@ fn prefix_keys(prefix: &str, key: &str) -> Option<String> {
     if prefix.is_empty() || prefix == "None" {
         return None;
     }
-    let prefix = if let Some(key) = prefix.strip_prefix("C-") {
-        format!("Ctrl-{key}")
-    } else if let Some(key) = prefix.strip_prefix("M-") {
-        format!("Alt-{key}")
+    Some(format!("{} {key}", readable_key(prefix)))
+}
+
+/// A key in tmux notation, readably: `C-]` is `Ctrl-]`, `M-q` is `Alt-q`.
+fn readable_key(key: &str) -> String {
+    if let Some(rest) = key.strip_prefix("C-") {
+        format!("Ctrl-{rest}")
+    } else if let Some(rest) = key.strip_prefix("M-") {
+        format!("Alt-{rest}")
     } else {
-        prefix.to_owned()
-    };
-    Some(format!("{prefix} {key}"))
+        key.to_owned()
+    }
 }
 
 /// `#{window_id} #{pane_id} #{pane_dead} #{pane_current_command}`.
@@ -872,6 +923,46 @@ mod tests {
         assert_eq!(prefix_keys("C-a", "L").as_deref(), Some("Ctrl-a L"));
         assert_eq!(prefix_keys("M-Space", "d").as_deref(), Some("Alt-Space d"));
         assert_eq!(prefix_keys("None", "d"), None);
+        assert_eq!(readable_key("F12"), "F12");
+        assert_eq!(readable_key("C-]"), "Ctrl-]");
+    }
+
+    #[test]
+    fn back_key_acts_only_in_dashboards() {
+        let Some(server) = server("back-key") else {
+            return;
+        };
+        let tmux =
+            Tmux::new(server.0.socket.clone(), "synto-test").with_back_key(Some("F12".to_owned()));
+        tmux.ensure_term("worker", "cat").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dash = tmux
+            .new_dashboard(dir.path(), &|_| "cat".to_owned(), true)
+            .unwrap();
+        let binding = tmux.run(&["list-keys", "-T", "root", "F12"]).unwrap();
+        assert!(
+            binding.contains("#{m:synto-test-dash-*,#{session_name}}")
+                && binding.contains("select-window -t :^")
+                && binding.contains("send-keys F12"),
+            "{binding}"
+        );
+        let right = tmux
+            .run(&[
+                "show-options",
+                "-v",
+                "-t",
+                &format!("={dash}:"),
+                "status-right",
+            ])
+            .unwrap();
+        assert!(right.contains("F12 dashboard"), "{right}");
+        // An empty key means none.
+        assert!(
+            Tmux::new(None, "x")
+                .with_back_key(Some(" ".to_owned()))
+                .back_key
+                .is_none()
+        );
     }
 
     fn shown(tmux: &Tmux, session: &str) -> String {
