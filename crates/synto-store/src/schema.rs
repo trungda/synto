@@ -9,6 +9,10 @@ CREATE TABLE workers (
     handle           TEXT NOT NULL UNIQUE,
     -- Editable display name.
     title            TEXT,
+    -- The synto session (one dashboard's group of workers, like a tmux
+    -- session) the worker belongs to: `0`, `1`, ... A session exists exactly
+    -- while it has workers. Not the agent's conversation (`session_id`).
+    session          TEXT NOT NULL,
     project          TEXT,
     agent            TEXT NOT NULL,
     dir              TEXT NOT NULL,
@@ -33,6 +37,7 @@ CREATE TABLE workers (
     refreshing_since INTEGER
 );
 CREATE INDEX workers_parent ON workers(parent_id);
+CREATE INDEX workers_session ON workers(session);
 
 CREATE TABLE events (
     id        INTEGER PRIMARY KEY,
@@ -65,4 +70,4 @@ CREATE INDEX prs_worker ON prs(worker_id);
 "#;
 
 /// Recorded in `PRAGMA user_version`. Bump it whenever [`SCHEMA`] changes.
-pub(crate) const SCHEMA_VERSION: i64 = 7;
+pub(crate) const SCHEMA_VERSION: i64 = 8;

@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
 
-use crate::model::{Caps, Event, HandleSpec, Location, NewWorker, Pr, Status, Worker};
+use crate::model::{Caps, Event, HandleSpec, Location, NewWorker, Pr, SessionInfo, Status, Worker};
 use crate::schema::{SCHEMA, SCHEMA_VERSION};
 
 #[derive(Debug, thiserror::Error)]
@@ -44,7 +44,7 @@ pub fn now_millis() -> i64 {
 const WORKER_COLUMNS: &str = "id, handle, title, project, agent, dir, worker_dir, repo, branch, \
                             base_ref, tmux_window, tmux_pane, status, exit_code, session_id, \
                             transcript_path, parent_id, created_at, updated_at, tmux_server, \
-                              refreshing_since";
+                              refreshing_since, session";
 
 /// Handle to the synto database.
 pub struct Store {
@@ -121,11 +121,15 @@ impl Store {
             HandleSpec::Exact(handle) => handle.clone(),
             HandleSpec::Prefix(prefix) => format!("{prefix}-{id}"),
         };
+        let session = match &worker.session {
+            Some(session) => session.clone(),
+            None => self.free_session_name()?,
+        };
         let now = now_millis();
         let inserted = self.conn.execute(
             "INSERT INTO workers (id, handle, title, project, agent, dir, worker_dir, status, \
-             session_id, parent_id, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, '', '', ?6, ?7, ?8, ?9, ?9)",
+             session_id, parent_id, created_at, updated_at, session) \
+             VALUES (?1, ?2, ?3, ?4, ?5, '', '', ?6, ?7, ?8, ?9, ?9, ?10)",
             params![
                 id,
                 handle,
@@ -136,6 +140,7 @@ impl Store {
                 worker.session_id,
                 worker.parent_id,
                 now,
+                session,
             ],
         );
         match inserted {
@@ -147,6 +152,37 @@ impl Store {
             }
             Err(err) => Err(err.into()),
         }
+    }
+
+    /// The lowest number no session is named, as a name (`0`, `1`, ...).
+    fn free_session_name(&self) -> Result<String> {
+        let mut stmt = self.conn.prepare("SELECT DISTINCT session FROM workers")?;
+        let taken: Vec<String> = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let free = (0..)
+            .map(|n: u64| n.to_string())
+            .find(|name| !taken.contains(name))
+            .unwrap_or_default();
+        Ok(free)
+    }
+
+    /// Every session, most recently active first.
+    pub fn sessions(&self) -> Result<Vec<SessionInfo>> {
+        let live = live_statuses();
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT session, COUNT(*), SUM(status IN ({live})), MAX(updated_at) FROM workers \
+             GROUP BY session ORDER BY MAX(updated_at) DESC, MAX(id) DESC"
+        ))?;
+        let rows = stmt.query_map([], |row| {
+            Ok(SessionInfo {
+                name: row.get(0)?,
+                workers: row.get::<_, i64>(1)? as usize,
+                live: row.get::<_, i64>(2)? as usize,
+                active_at: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Fails if inserting one more live worker would exceed `caps`. Runs under
@@ -491,6 +527,7 @@ fn worker_from_row(row: &Row<'_>) -> rusqlite::Result<Result<Worker>> {
         updated_at: row.get(18)?,
         tmux_server: row.get(19)?,
         refreshing_since: row.get(20)?,
+        session: row.get(21)?,
     }))
 }
 
@@ -514,6 +551,36 @@ mod tests {
             agent: "claude".to_owned(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn sessions_take_the_lowest_free_name_and_end_with_their_workers() {
+        let store = Store::open_in_memory().unwrap();
+        let in_session = |session: Option<&str>| NewWorker {
+            session: session.map(str::to_owned),
+            ..new_worker("w")
+        };
+        let a = store.insert_worker(&in_session(None)).unwrap();
+        let b = store.insert_worker(&in_session(None)).unwrap();
+        let c = store.insert_worker(&in_session(Some("0"))).unwrap();
+        assert_eq!((a.session.as_str(), b.session.as_str()), ("0", "1"));
+        assert_eq!(c.session, "0");
+        store.set_status(c.id, Status::Exited, Some(0)).unwrap();
+
+        let sessions = store.sessions().unwrap();
+        let summary: Vec<_> = sessions
+            .iter()
+            .map(|s| (s.name.as_str(), s.workers, s.live))
+            .collect();
+        // Session 0 was active last (c's status change).
+        assert_eq!(summary, [("0", 2, 1), ("1", 1, 1)]);
+
+        // Session 0 ends with its last worker; its name is free again.
+        store.delete_worker(a.id).unwrap();
+        store.delete_worker(c.id).unwrap();
+        assert_eq!(store.sessions().unwrap().len(), 1);
+        let d = store.insert_worker(&in_session(None)).unwrap();
+        assert_eq!(d.session, "0");
     }
 
     #[test]

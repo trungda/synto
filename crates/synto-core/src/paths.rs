@@ -36,11 +36,6 @@ impl Home {
         self.root.join("config.toml")
     }
 
-    /// Directory `synto` was last launched from.
-    pub fn launch_dir(&self) -> PathBuf {
-        self.root.join("launch-dir")
-    }
-
     pub fn hook_log(&self) -> PathBuf {
         self.root.join("hook.log")
     }

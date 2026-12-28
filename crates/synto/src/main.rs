@@ -16,8 +16,8 @@ use clap::{Parser, Subcommand};
 
 /// Run and supervise many coding agents.
 ///
-/// Run `synto` with no arguments to open the dashboard; everything can be done
-/// from there. The subcommands below are for scripts and for agents delegating
+/// Run `synto` with no arguments to open a dashboard on a new, empty session;
+/// `synto attach` reopens an earlier one. Everything can be done from there. The subcommands below are for scripts and for agents delegating
 /// work. WORKER is a worker's number (`12`) or handle (`survey-hnsw-12`).
 #[derive(Parser)]
 #[command(name = "synto", version)]
@@ -33,8 +33,15 @@ enum Command {
     /// Pull requests recorded for workers.
     #[command(subcommand)]
     Pr(PrCommand),
-    /// List workers.
+    /// Open the dashboard on an earlier session (default: the most recently
+    /// active one).
+    #[command(visible_alias = "a")]
+    Attach { session: Option<String> },
+    /// List workers, by session.
     Ls {
+        /// Only this session's workers.
+        #[arg(long)]
+        session: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -44,8 +51,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Jump to (or attach to) a worker's tmux window.
-    Attach { worker: String },
+    /// Open a dashboard on a worker's session, showing its window.
+    Jump { worker: String },
     /// Type a message into a worker's agent and press Enter.
     Send {
         worker: String,
@@ -62,11 +69,11 @@ enum Command {
         worker: Option<String>,
         /// Resume every worker lost when tmux went away (crash, reboot); workers
         /// you stopped stay stopped.
-        #[arg(long, conflicts_with_all = ["worker", "attach"])]
+        #[arg(long, conflicts_with_all = ["worker", "jump"])]
         all: bool,
         /// Jump to the worker's window afterwards.
         #[arg(long)]
-        attach: bool,
+        jump: bool,
     },
     /// Continue a Claude worker in a fresh conversation primed with its notes.
     /// A live worker first finishes its turn and updates its notes.
@@ -104,9 +111,20 @@ enum Command {
     Diff { worker: String },
     /// List configured agents.
     Agents,
-    /// Run the dashboard in this terminal (no tmux session setup).
+    /// Runs a dashboard inside the tmux session `synto` created for it; not
+    /// for direct use.
     #[command(hide = true)]
-    Tui,
+    Dashboard {
+        /// The dashboard's tmux session.
+        #[arg(long)]
+        tmux: String,
+        /// The synto session it shows (default: a new one).
+        #[arg(long)]
+        session: Option<String>,
+        /// Worker whose window to show once it starts.
+        #[arg(long)]
+        jump: Option<String>,
+    },
     /// Called by agent hooks; not for direct use.
     #[command(hide = true)]
     Hook {
@@ -161,24 +179,21 @@ fn main() {
 fn run(cli: Cli) -> anyhow::Result<()> {
     let synto = synto_core::Synto::open()?;
     let Some(command) = cli.command else {
-        return tui::launch(&synto);
+        return tui::launch(&synto, None, None);
     };
     match command {
         Command::New(args) => cli::new(&synto, args),
         Command::Pr(PrCommand::Add { url, worker }) => cli::pr_add(&synto, worker, &url),
         Command::Pr(PrCommand::Ls { worker }) => cli::pr_ls(&synto, worker.as_deref()),
-        Command::Ls { json } => cli::ls(&synto, json),
+        Command::Attach { session } => cli::attach(&synto, session),
+        Command::Ls { session, json } => cli::ls(&synto, session.as_deref(), json),
         Command::Show { worker, json } => cli::show(&synto, &worker, json),
-        Command::Attach { worker } => cli::attach(&synto, &worker),
+        Command::Jump { worker } => cli::jump(&synto, &worker),
         Command::Send { worker, message } => cli::send(&synto, &worker, &message.join(" ")),
         Command::Rename { worker, title } => cli::rename(&synto, &worker, &title.join(" ")),
         Command::Stop { worker } => cli::stop(&synto, &worker),
-        Command::Resume {
-            worker,
-            all,
-            attach,
-        } => match worker {
-            Some(worker) if !all => cli::resume(&synto, &worker, attach),
+        Command::Resume { worker, all, jump } => match worker {
+            Some(worker) if !all => cli::resume(&synto, &worker, jump),
             _ => cli::resume_lost(&synto),
         },
         Command::Refresh { worker, now } => cli::refresh(&synto, &worker, now),
@@ -191,7 +206,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Wait { workers, timeout } => cli::wait(&synto, &workers, timeout),
         Command::Diff { worker } => cli::diff(&synto, &worker),
         Command::Agents => cli::agents(&synto),
-        Command::Tui => tui::run(&synto),
+        Command::Dashboard {
+            tmux,
+            session,
+            jump,
+        } => tui::run(&synto, session, tmux, jump),
         Command::Hook { .. } => unreachable!("handled before opening synto"),
     }
 }
