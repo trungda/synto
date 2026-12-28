@@ -5,7 +5,7 @@ lifecycle, a place in a tree of workers, and state that survives crashes. You su
 a live terminal dashboard; agents use the same runtime to start and wait on other agents. Claude
 Code is first-class today; more agents are on the [roadmap](#roadmap).
 
-<!-- Demo GIF goes here: docs/demo.gif -->
+![synto demo: one agent starts three workers, waits for them, and compares the results](docs/demo.gif)
 
 - **Agents run agents.** A worker can start child workers (`synto new`), wait on them
   (`synto wait`) and read their outputs; you watch and steer the whole tree.
