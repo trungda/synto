@@ -42,8 +42,8 @@ pub fn now_millis() -> i64 {
 }
 
 const WORKER_COLUMNS: &str = "id, handle, title, project, agent, dir, worker_dir, repo, branch, \
-                            base_ref, tmux_window, tmux_pane, status, exit_code, session_id, \
-                            transcript_path, parent_id, created_at, updated_at, tmux_server, \
+                            base_ref, term, term_instance, status, exit_code, session_id, \
+                            transcript_path, parent_id, created_at, updated_at, \
                               refreshing_since, session";
 
 /// Handle to the synto database.
@@ -294,12 +294,12 @@ impl Store {
         self.update(id, "title = ?2", params![id, title, now_millis()])
     }
 
-    /// Records the worker's pane and the tmux server it lives on.
-    pub fn set_tmux(&self, id: i64, window: &str, pane: &str, server: Option<&str>) -> Result<()> {
+    /// Records the worker's terminal and the backend instance it lives on.
+    pub fn set_term(&self, id: i64, term: &str, instance: Option<&str>) -> Result<()> {
         self.update(
             id,
-            "tmux_window = ?2, tmux_pane = ?3, tmux_server = ?4",
-            params![id, window, pane, server, now_millis()],
+            "term = ?2, term_instance = ?3",
+            params![id, term, instance, now_millis()],
         )
     }
 
@@ -516,8 +516,8 @@ fn worker_from_row(row: &Row<'_>) -> rusqlite::Result<Result<Worker>> {
         repo: row.get(7)?,
         branch: row.get(8)?,
         base_ref: row.get(9)?,
-        tmux_window: row.get(10)?,
-        tmux_pane: row.get(11)?,
+        term: row.get(10)?,
+        term_instance: row.get(11)?,
         status,
         exit_code: row.get(13)?,
         session_id: row.get(14)?,
@@ -525,9 +525,8 @@ fn worker_from_row(row: &Row<'_>) -> rusqlite::Result<Result<Worker>> {
         parent_id: row.get(16)?,
         created_at: row.get(17)?,
         updated_at: row.get(18)?,
-        tmux_server: row.get(19)?,
-        refreshing_since: row.get(20)?,
-        session: row.get(21)?,
+        refreshing_since: row.get(19)?,
+        session: row.get(20)?,
     }))
 }
 
@@ -752,7 +751,7 @@ mod tests {
     }
 
     #[test]
-    fn updates_location_status_title_tmux_and_session() {
+    fn updates_location_status_title_term_and_session() {
         let store = Store::open_in_memory().unwrap();
         let id = store.insert_worker(&new_worker("a")).unwrap().id;
         store
@@ -767,7 +766,7 @@ mod tests {
             )
             .unwrap();
         store.set_title(id, Some("Survey")).unwrap();
-        store.set_tmux(id, "@1", "%1", Some("123:456")).unwrap();
+        store.set_term(id, "@1 %1", Some("123:456")).unwrap();
         store.set_status(id, Status::Exited, Some(2)).unwrap();
         store.set_session(id, Some("sid"), None).unwrap();
         store.set_session(id, None, Some("/t.jsonl")).unwrap();
@@ -779,8 +778,8 @@ mod tests {
         );
         assert_eq!(worker.branch.as_deref(), Some("synto/a-1"));
         assert_eq!(worker.name(), "Survey");
-        assert_eq!(worker.tmux_pane.as_deref(), Some("%1"));
-        assert_eq!(worker.tmux_server.as_deref(), Some("123:456"));
+        assert_eq!(worker.term.as_deref(), Some("@1 %1"));
+        assert_eq!(worker.term_instance.as_deref(), Some("123:456"));
         assert_eq!((worker.status, worker.exit_code), (Status::Exited, Some(2)));
         assert_eq!(worker.session_id.as_deref(), Some("sid"));
         assert_eq!(worker.transcript_path.as_deref(), Some("/t.jsonl"));

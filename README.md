@@ -85,8 +85,8 @@ and jumping to a worker in one never moves another.
 | `j` `k` | move · `g` `G` top / bottom · `?` help · `q` quit (agents keep running) |
 
 You don't need to know tmux: inside a worker's window, the tmux status line shows how many
-workers need you and the key back to the dashboard (turn it off with `status_line = false` under
-`[tmux]` in the config; it only changes the dashboards' sessions, never your own).
+workers need you and the key back to the dashboard (turn it off with `status_line = false` in the
+config; it only changes the dashboards' sessions, never your own).
 
 Status: `●` running · `◉` waiting for you · `○` idle · `◌` starting · `✓` exited · `✗` killed.
 `±N` after a worker means N files in its worktree have uncommitted changes; the detail pane's

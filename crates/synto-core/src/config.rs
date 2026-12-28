@@ -1,4 +1,4 @@
-//! `config.toml`: agent definitions, tmux settings and spawn limits.
+//! `config.toml`: agent definitions, terminal backend settings and spawn limits.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -14,20 +14,23 @@ pub const DEFAULT_CONFIG: &str = r#"# synto configuration. Edit freely; synto re
 # Agent used when `synto new` is given no `--agent`.
 default_agent = "claude"
 
+# What keeps the agents' terminals alive. Only "tmux" today.
+backend = "tmux"
+# Show worker statuses and the key back to the dashboard in the dashboard's
+# status line (synto's own only; your other tmux sessions are untouched).
+status_line = true
+
 [tmux]
 # Every worker is a window in this tmux session.
 session = "synto"
 # `tmux -L <socket>`; leave unset to use your normal tmux server.
 # socket = "synto"
-# Show worker statuses and the key back to the dashboard in this session's
-# status line (this session only; your other tmux sessions are untouched).
-status_line = true
 
 [editor]
 # What `o` in the dashboard opens a worker's repo with; the directory is appended.
 # Default: $VISUAL, then $EDITOR, then `code`.
 # command = "nvim"
-# true: a terminal editor, opened in a tmux window next to the agent.
+# true: a terminal editor, opened in a terminal next to the agent's.
 # false: a GUI editor, launched in the background. Default: guessed from command.
 # terminal = true
 
@@ -84,6 +87,14 @@ start = "${SHELL:-/bin/sh}"
 pub struct Config {
     #[serde(default = "default_agent")]
     pub default_agent: String,
+    /// The terminal backend (`tmux`).
+    #[serde(default = "default_backend")]
+    pub backend: String,
+    /// Put worker statuses and the way back to the dashboard in the
+    /// dashboard's status line.
+    #[serde(default = "default_true")]
+    pub status_line: bool,
+    /// Settings of the `tmux` backend.
     #[serde(default)]
     pub tmux: TmuxConfig,
     #[serde(default)]
@@ -135,10 +146,6 @@ pub struct TmuxConfig {
     #[serde(default = "default_session")]
     pub session: String,
     pub socket: Option<String>,
-    /// Put worker statuses and the way back to the dashboard in the session's
-    /// tmux status line.
-    #[serde(default = "default_true")]
-    pub status_line: bool,
 }
 
 impl Default for TmuxConfig {
@@ -146,7 +153,6 @@ impl Default for TmuxConfig {
         TmuxConfig {
             session: default_session(),
             socket: None,
-            status_line: true,
         }
     }
 }
@@ -156,7 +162,7 @@ impl Default for TmuxConfig {
 pub struct EditorConfig {
     /// Shell command the directory is appended to.
     pub command: Option<String>,
-    /// Whether it runs in a terminal (tmux window) rather than as a GUI app.
+    /// Whether it runs in a terminal rather than as a GUI app.
     pub terminal: Option<bool>,
 }
 
@@ -286,6 +292,10 @@ impl Config {
 
 fn default_agent() -> String {
     "claude".to_owned()
+}
+
+fn default_backend() -> String {
+    "tmux".to_owned()
 }
 
 fn default_true() -> bool {

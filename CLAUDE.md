@@ -19,12 +19,17 @@ make fmt                # cargo +nightly fmt --all + dprint fmt
 | crate         | role                                                                      |
 | ------------- | ------------------------------------------------------------------------- |
 | `synto-store` | SQLite state (`workers`, `events`, `prs`), schema in `schema.rs`          |
-| `synto-mux`   | `Mux` trait + `Tmux` backend (runs the `tmux` command)                    |
+| `synto-mux`   | `Mux` trait (terminal backends) + the `Tmux` backend                      |
 | `synto-core`  | config, agent command building, Claude hooks/transcripts, worktrees, ops  |
 | `synto`       | binary: clap CLI (`cli.rs`), hook entry (`hook.rs`), ratatui TUI (`tui/`) |
 
 ## Invariants
 
+- synto is backend-agnostic: only `synto-mux/src/tmux.rs` knows tmux. Everything else goes through
+  the `Mux` trait, with opaque `TermRef`s for terminals and opaque dashboard names; the schema
+  stores `term`/`term_instance`, never backend ids by name. `Synto::open` (`backend()` in
+  `ops.rs`) is the one place a backend is chosen, from `backend =` in the config. Code stays
+  generic over `M: Mux` (no `dyn`).
 - The core is agent-agnostic. Agent-specific behavior lives behind `AgentKind` in
   `synto-core/src/agent.rs` (command lines) and `claude.rs` (hooks, transcripts). Generic agents
   must keep working with no hooks at all.
@@ -38,7 +43,7 @@ make fmt                # cargo +nightly fmt --all + dprint fmt
 - Workers belong to a synto `session` (a column, like a tmux session): `synto` opens a dashboard on
   a new one, `synto attach` an earlier one. A session exists exactly while it has workers;
   children always join their parent's. Not to be confused with `session_id`, the agent's
-  conversation. All workers' windows live in one tmux session nobody attaches to; each dashboard
+  conversation. With tmux, all workers' windows live in one tmux session nobody attaches to; each dashboard
   is a tmux session of its own (dashboard in window 0) that its loader links its workers' windows
   into.
 - synto has one user: make breaking changes freely, with no migrations or compatibility shims.

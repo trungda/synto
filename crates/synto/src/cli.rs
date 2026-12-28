@@ -302,9 +302,9 @@ pub fn show(synto: &Synto, key: &str, json: bool) -> anyhow::Result<()> {
 
 pub fn jump(synto: &Synto, key: &str) -> anyhow::Result<()> {
     let worker = synto.worker(key)?;
-    synto.pane(&worker)?.with_context(|| {
+    synto.term(&worker)?.with_context(|| {
         format!(
-            "worker `{}` has no open pane; try `synto resume {}`",
+            "worker `{}` has no open terminal; try `synto resume {}`",
             worker.handle, worker.handle
         )
     })?;

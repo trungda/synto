@@ -1,5 +1,5 @@
 //! The dashboard's background loader. Everything the dashboard shows that
-//! costs I/O (tmux, git, transcripts, SQLite, `gh`) is gathered on this thread
+//! costs I/O (the terminal backend, git, transcripts, SQLite, `gh`) is gathered on this thread
 //! and sent to the UI as updates, so keys and drawing never wait on it.
 //!
 //! Work is driven by change rather than a fixed refresh: SQLite's
@@ -17,18 +17,17 @@ use synto_core::Synto;
 use synto_core::claude::{Activity, SessionStats, Subagent, TranscriptReader};
 use synto_core::pr::PrRef;
 use synto_core::worktree::{self, Changes};
-use synto_mux::{Mux, PaneRef};
+use synto_mux::{Mux, Summary, TermRef};
 use synto_store::{Event as WorkerEvent, Pr, Status, Worker};
 
 use super::Repo;
 use super::prs::{Job, PrWatcher};
 use crate::trace::Trace;
-use crate::view::status_text;
 
 /// How often the database is checked for changes.
 const TICK: Duration = Duration::from_millis(20);
-/// How often tmux is asked which panes exist, to catch panes that went away
-/// without a hook firing (a killed window, a dead server).
+/// How often the backend is asked which terminals exist, to catch ones that
+/// went away without a hook firing (a killed window, a dead tmux server).
 const RECONCILE: Duration = Duration::from_secs(1);
 /// How often transcripts are checked for growth.
 const STATS: Duration = Duration::from_millis(500);
@@ -68,9 +67,9 @@ enum Request {
     /// The dashboard's session changed (its first worker started, or its
     /// last one was removed).
     Session(Option<String>),
-    /// Show this pane in the dashboard's tmux session. Only the loader links
-    /// windows there, so two links of one window never race.
-    Show(PaneRef),
+    /// Show this terminal in the dashboard. Only the loader changes what the
+    /// dashboard can reach, so two changes never race.
+    Show(TermRef),
 }
 
 /// What the loader sends the UI: each is sent only when it changed.
@@ -129,8 +128,8 @@ impl Loader {
     }
 
     /// Takes the dashboard's terminal to `pane` (enter, `s`, `synto jump`).
-    pub fn show(&self, pane: PaneRef) {
-        let _ = self.requests.send(Request::Show(pane));
+    pub fn show(&self, term: TermRef) {
+        let _ = self.requests.send(Request::Show(term));
     }
 
     /// The next pending update, without waiting.
@@ -182,10 +181,10 @@ struct State {
     workers: Vec<Worker>,
     /// The dashboard's synto session, whose summary its status line shows.
     session: Option<String>,
-    /// The tmux session the dashboard runs in.
+    /// The dashboard, as the backend names it.
     dashboard: String,
-    /// The windows last linked into and out of `dashboard`.
-    links: Option<(Vec<String>, Vec<String>)>,
+    /// The terminals last made reachable from `dashboard`, and not.
+    links: Option<(Vec<TermRef>, Vec<TermRef>)>,
     stats: HashMap<i64, SessionStats>,
     prs: HashMap<i64, Vec<Pr>>,
     git: HashMap<i64, Changes>,
@@ -195,14 +194,13 @@ struct State {
     /// Directories the repos in `detail` were computed from.
     repos_from: Vec<PathBuf>,
     last_error: Option<String>,
-    /// The dashboard's own pane (`$TMUX_PANE`), and whether its window was
-    /// visible at the last reconcile.
-    own_pane: Option<String>,
+    /// Whether the dashboard was visible at the last reconcile.
     visible: bool,
-    /// The keys back to the dashboard, once tmux told us.
+    /// The keys back to the dashboard, once the backend told us.
     back_keys: Option<String>,
-    /// What synto's tmux status line was last set to (`None`: not managed).
-    status_line: Option<String>,
+    /// What the dashboard's status line was last set to (`None`: not
+    /// managed).
+    status_line: Option<Option<Summary>>,
     trace: Trace,
 }
 
@@ -214,9 +212,6 @@ impl State {
         updates: Sender<Update>,
     ) -> Self {
         let trace = Trace::new(synto.home.root());
-        let own_pane = std::env::var("TMUX_PANE")
-            .ok()
-            .filter(|_| synto.mux.inside_this_server());
         State {
             synto,
             updates,
@@ -243,7 +238,6 @@ impl State {
             detail: DetailData::default(),
             repos_from: Vec::new(),
             last_error: None,
-            own_pane,
             visible: true,
             back_keys: None,
             status_line: None,
@@ -280,8 +274,8 @@ impl State {
                 self.session = session;
                 self.forced = true;
             }
-            Request::Show(pane) => {
-                if let Err(err) = self.synto.mux.show(&self.dashboard, &pane) {
+            Request::Show(term) => {
+                if let Err(err) = self.synto.mux.show(&self.dashboard, &term) {
                     self.last_error = None;
                     self.error(format!("jump: {err}"));
                 }
@@ -304,20 +298,18 @@ impl State {
 
         if reconcile || db_changed {
             if reconcile && self.back_keys.is_none() {
-                sent &= self.setup_tmux();
+                sent &= self.setup_dashboard();
             }
             if reconcile {
-                // tmux may have changed under us (a window unlinked by hand).
+                // The backend may have changed under us (e.g. a tmux window
+                // unlinked by hand).
                 self.links = None;
                 self.clock.reconciled = Some(Instant::now());
-                match self.synto.reconcile_panes() {
+                match self.synto.reconcile_terms() {
                     Ok(_) => {
                         self.last_error = None;
-                        // Outside tmux, assume visible.
-                        self.visible = self
-                            .own_pane
-                            .as_ref()
-                            .is_none_or(|own| self.synto.mux.pane_visible(own).unwrap_or(true));
+                        // When the backend can't tell, assume visible.
+                        self.visible = self.synto.mux.dashboard_visible().unwrap_or(true);
                     }
                     Err(err) => sent &= self.error(format!("refresh: {err}")),
                 }
@@ -383,68 +375,65 @@ impl State {
     }
 
     /// Learns the keys back to the dashboard, and starts keeping the
-    /// summary its tmux session shows in its status line current.
-    fn setup_tmux(&mut self) -> bool {
-        let Some(keys) = self
-            .own_pane
-            .as_ref()
-            .and_then(|own| self.synto.mux.back_keys(own))
-        else {
+    /// summary the dashboard's status line shows current.
+    fn setup_dashboard(&mut self) -> bool {
+        let Some(keys) = self.synto.mux.back_keys() else {
             return true;
         };
         self.back_keys = Some(keys.clone());
-        if self.synto.config.tmux.status_line {
+        if self.synto.config.status_line {
             // Never a real summary, so the first update always happens.
-            self.status_line = Some("\0".to_owned());
+            self.status_line = Some(None);
         }
         self.send(Update::BackKeys(keys))
     }
 
-    /// Links this session's live workers into the dashboard's tmux session,
-    /// next to the dashboard, and other sessions' out (e.g. after `synto
-    /// attach` of a session whose last worker then ended).
+    /// Makes this session's live workers reachable from the dashboard and
+    /// other sessions' not (e.g. after `synto attach` of a session whose last
+    /// worker then ended).
     fn update_links(&mut self) {
         let mut links = (Vec::new(), Vec::new());
         for worker in &self.workers {
-            let Some(window) = worker
-                .tmux_window
-                .clone()
-                .filter(|_| worker.status.is_live())
-            else {
+            let Some(term) = worker.term.clone().filter(|_| worker.status.is_live()) else {
                 continue;
             };
             if self.session.as_deref() == Some(worker.session.as_str()) {
-                links.0.push(window);
+                links.0.push(TermRef::new(term));
             } else {
-                links.1.push(window);
+                links.1.push(TermRef::new(term));
             }
         }
         if self.links.as_ref() == Some(&links) {
             return;
         }
-        // Fails only if the dashboard's tmux session is gone, which ends
-        // the dashboard anyway.
+        // Fails only if the dashboard itself is gone, which ends it anyway.
         let _ = self
             .synto
             .mux
-            .link_windows(&self.dashboard, &links.0, &links.1);
+            .sync_dashboard(&self.dashboard, &links.0, &links.1);
         self.links = Some(links);
     }
 
-    /// Sets the summary in the dashboard's tmux session when it changed.
+    /// Sets the summary the dashboard shows when it changed.
     fn update_status_line(&mut self) {
-        let Some(current) = &self.status_line else {
+        let Some(current) = self.status_line else {
             return;
         };
-        let statuses: Vec<Status> = self
-            .workers
-            .iter()
-            .filter(|worker| self.session.as_deref() == Some(worker.session.as_str()))
-            .map(|worker| worker.status)
-            .collect();
-        let text = status_text(&statuses);
-        if *current != text && self.synto.mux.set_status(&self.dashboard, &text).is_ok() {
-            self.status_line = Some(text);
+        let mut summary = Summary::default();
+        for worker in &self.workers {
+            if self.session.as_deref() != Some(worker.session.as_str()) {
+                continue;
+            }
+            match worker.status {
+                Status::Waiting => summary.waiting += 1,
+                Status::Running | Status::Starting => summary.running += 1,
+                Status::Idle => summary.idle += 1,
+                _ => {}
+            }
+        }
+        if current != Some(summary) && self.synto.mux.set_status(&self.dashboard, &summary).is_ok()
+        {
+            self.status_line = Some(Some(summary));
         }
     }
 
@@ -681,13 +670,18 @@ impl State {
             self.detail.clone()
         };
         self.clock.screen = Some(Instant::now());
-        // Reconciling keeps the stored pane current, so a live worker's pane
-        // is captured directly rather than listing tmux's panes again.
+        // Reconciling keeps the stored terminal current, so a live worker's
+        // is captured directly rather than listing the terminals again.
         detail.screen = worker
-            .tmux_pane
-            .as_deref()
+            .term
+            .clone()
             .filter(|_| worker.status.is_live())
-            .and_then(|pane| self.synto.mux.capture(pane, SCREEN_LINES).ok());
+            .and_then(|term| {
+                self.synto
+                    .mux
+                    .capture(&TermRef::new(term), SCREEN_LINES)
+                    .ok()
+            });
         if let Some(transcript) = self.transcript(&worker) {
             detail.activity = self.transcripts.activity(&transcript);
             detail.subagents = self.transcripts.subagents(&transcript);

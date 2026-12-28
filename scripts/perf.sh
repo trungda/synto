@@ -91,7 +91,7 @@ done
 # session of its own on the same server, as `synto attach` would start it.
 DASH="=perf-dash:"
 tmux -L "$SOCKET" new-session -d -s perf-dash -x 200 -y 50 \
-    "SYNTO_TRACE=1 SYNTO_HOME=$SYNTO_HOME $S dashboard --tmux perf-dash --session 0"
+    "SYNTO_TRACE=1 SYNTO_HOME=$SYNTO_HOME $S dashboard --id perf-dash --session 0"
 if [ "${PERF_ATTACH:-0}" = 1 ]; then
     script -qfc "stty cols 200 rows 50; tmux -L $SOCKET attach -t $DASH" /dev/null >/dev/null 2>&1 &
 fi

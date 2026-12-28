@@ -1,4 +1,4 @@
-//! `synto`: run and supervise many coding agents in tmux.
+//! `synto`: run and supervise many coding agents.
 //!
 //! `synto` with no arguments opens the dashboard, which is the whole user
 //! interface. The subcommands are the same operations in scriptable form; the
@@ -67,7 +67,7 @@ enum Command {
     Resume {
         #[arg(required_unless_present = "all")]
         worker: Option<String>,
-        /// Resume every worker lost when tmux went away (crash, reboot); workers
+        /// Resume every worker lost in a crash or reboot; workers
         /// you stopped stay stopped.
         #[arg(long, conflicts_with_all = ["worker", "jump"])]
         all: bool,
@@ -111,13 +111,13 @@ enum Command {
     Diff { worker: String },
     /// List configured agents.
     Agents,
-    /// Runs a dashboard inside the tmux session `synto` created for it; not
+    /// Runs a dashboard in the place the terminal backend made for it; not
     /// for direct use.
     #[command(hide = true)]
     Dashboard {
-        /// The dashboard's tmux session.
+        /// The dashboard, as the backend names it.
         #[arg(long)]
-        tmux: String,
+        id: String,
         /// The synto session it shows (default: a new one).
         #[arg(long)]
         session: Option<String>,
@@ -166,10 +166,6 @@ fn main() {
         hook::run(&event, code, worker, home);
         return;
     }
-    if let Err(err) = synto_mux::Tmux::check_installed() {
-        eprintln!("{err}");
-        std::process::exit(1);
-    }
     if let Err(err) = run(cli) {
         eprintln!("synto: {err:#}");
         std::process::exit(1);
@@ -206,11 +202,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Wait { workers, timeout } => cli::wait(&synto, &workers, timeout),
         Command::Diff { worker } => cli::diff(&synto, &worker),
         Command::Agents => cli::agents(&synto),
-        Command::Dashboard {
-            tmux,
-            session,
-            jump,
-        } => tui::run(&synto, session, tmux, jump),
+        Command::Dashboard { id, session, jump } => tui::run(&synto, session, id, jump),
         Command::Hook { .. } => unreachable!("handled before opening synto"),
     }
 }

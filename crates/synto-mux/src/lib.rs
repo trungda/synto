@@ -1,15 +1,18 @@
-//! Terminal-multiplexer abstraction synto uses to host agents.
+//! Terminal backends synto hosts agents in.
 //!
-//! Agents run as ordinary interactive programs inside multiplexer panes; synto
-//! only spawns, observes, messages, focuses and kills those panes. [`Tmux`] is
-//! the only backend today; the [`Mux`] trait keeps the rest of synto (and its
-//! tests) independent of it.
+//! Agents run as ordinary interactive programs, each in a terminal a backend
+//! keeps alive; synto only spawns, observes, messages, shows and kills those
+//! terminals. The [`Mux`] trait is everything the rest of synto knows about a
+//! backend: terminals are named by opaque [`TermRef`]s, and dashboards (where
+//! a person looks at them) by opaque names. [`Tmux`] is the only backend
+//! today.
 
 mod tmux;
 
 use std::path::Path;
+use std::process::Command;
 
-pub use tmux::{MIN_TMUX_VERSION, STATUS_OPTION, Tmux};
+pub use tmux::{MIN_TMUX_VERSION, Tmux};
 
 #[derive(Debug, thiserror::Error)]
 pub enum MuxError {
@@ -23,24 +26,38 @@ pub enum MuxError {
     Failed { cmd: String, stderr: String },
     #[error("unexpected output from `{cmd}`: {output}")]
     Parse { cmd: String, output: String },
-    /// tmux is missing or too old; the message says how to install it.
+    /// The backend is missing or too old; the message says how to install it.
     #[error("{0}")]
     Unavailable(String),
 }
 
 pub type Result<T> = std::result::Result<T, MuxError>;
 
-/// Identifies a spawned pane and the window that holds it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PaneRef {
-    pub window: String,
-    pub pane: String,
+/// Names one terminal a backend runs. Only the backend that issued it
+/// interprets it; everyone else stores and compares it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TermRef(String);
+
+impl TermRef {
+    pub fn new(id: impl Into<String>) -> Self {
+        TermRef(id.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
-/// What to run in a new pane.
+impl std::fmt::Display for TermRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// What to run in a new terminal.
 #[derive(Debug, Clone)]
 pub struct SpawnSpec<'a> {
-    /// Window name shown in the multiplexer's status bar.
+    /// Name a person sees for it (e.g. in a status bar).
     pub name: &'a str,
     pub dir: &'a Path,
     /// Shell command line, run through the user's shell.
@@ -48,35 +65,74 @@ pub struct SpawnSpec<'a> {
     pub env: &'a [(String, String)],
 }
 
-/// Liveness snapshot of one pane.
+/// Liveness snapshot of one terminal.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PaneInfo {
-    pub window: String,
-    pub pane: String,
-    /// The pane's process exited but the pane is kept open.
+pub struct TermInfo {
+    pub term: TermRef,
+    /// Its process exited but the terminal is kept open.
     pub dead: bool,
-    /// Foreground command currently running in the pane.
+    /// Foreground command currently running in it.
     pub current_command: String,
 }
 
+/// How many of a dashboard's workers are in each state that matters, for
+/// [`Mux::set_status`] to show however the backend can.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Summary {
+    /// Waiting for the person (a permission prompt, a question).
+    pub waiting: usize,
+    pub running: usize,
+    pub idle: usize,
+}
+
 pub trait Mux {
-    fn spawn(&self, spec: &SpawnSpec<'_>) -> Result<PaneRef>;
-    /// The window called `name` in synto's session, created running `command`
-    /// (as the session's first window if the session is new) if missing.
-    fn ensure_window(&self, name: &str, command: &str) -> Result<PaneRef>;
-    /// All panes in synto's session (empty if the session doesn't exist).
-    fn panes(&self) -> Result<Vec<PaneInfo>>;
-    /// Identifies the running server (`None` if none is running). Pane ids
-    /// are only unique within one server, so callers pair them with this.
-    fn server_id(&self) -> Result<Option<String>>;
-    /// [`Mux::server_id`] and [`Mux::panes`] together; backends override it
-    /// to answer both in one round trip.
-    fn live_panes(&self) -> Result<(Option<String>, Vec<PaneInfo>)> {
-        Ok((self.server_id()?, self.panes()?))
+    fn spawn(&self, spec: &SpawnSpec<'_>) -> Result<TermRef>;
+    /// The terminal called `name`, started running `command` if missing.
+    fn ensure_term(&self, name: &str, command: &str) -> Result<TermRef>;
+    /// All of synto's terminals (empty if the backend runs none).
+    fn terms(&self) -> Result<Vec<TermInfo>>;
+    /// Identifies the running backend instance (`None` if none is running).
+    /// Terminal references are only unique within one instance, so callers
+    /// pair them with this.
+    fn instance(&self) -> Result<Option<String>>;
+    /// [`Mux::instance`] and [`Mux::terms`] together; backends override it
+    /// to answer both at once.
+    fn live_terms(&self) -> Result<(Option<String>, Vec<TermInfo>)> {
+        Ok((self.instance()?, self.terms()?))
     }
-    /// The last `lines` lines of the pane's screen and scrollback.
-    fn capture(&self, pane: &str, lines: usize) -> Result<String>;
-    /// Pastes `text` into the pane and presses Enter.
-    fn send_text(&self, pane: &PaneRef, text: &str) -> Result<()>;
-    fn kill(&self, pane: &PaneRef) -> Result<()>;
+    /// The last `lines` lines of the terminal's screen and scrollback.
+    fn capture(&self, term: &TermRef, lines: usize) -> Result<String>;
+    /// Pastes `text` into the terminal and presses Enter.
+    fn send_text(&self, term: &TermRef, text: &str) -> Result<()>;
+    fn kill(&self, term: &TermRef) -> Result<()>;
+
+    /// Starts a dashboard: a place of its own where one person looks at
+    /// terminals, running `command(name)` (the dashboard program) and in
+    /// `dir`. With `status_line`, it shows [`Mux::set_status`] text and the
+    /// keys back to the dashboard. Returns the dashboard's name.
+    fn new_dashboard(
+        &self,
+        dir: &Path,
+        command: &dyn Fn(&str) -> String,
+        status_line: bool,
+    ) -> Result<String>;
+    /// Takes this terminal to `dashboard`: either done (`None`), or the
+    /// command to run in this terminal, which returns when the person
+    /// leaves.
+    fn enter_dashboard(&self, dashboard: &str) -> Result<Option<Command>>;
+    /// Ends `dashboard`; the terminals it showed keep running.
+    fn close_dashboard(&self, dashboard: &str) -> Result<()>;
+    /// Makes `shown` reachable from `dashboard` and `hidden` not; other
+    /// terminals (e.g. a shell opened from it) are left as they are.
+    fn sync_dashboard(&self, dashboard: &str, shown: &[TermRef], hidden: &[TermRef]) -> Result<()>;
+    /// Shows `term` in `dashboard`.
+    fn show(&self, dashboard: &str, term: &TermRef) -> Result<()>;
+    /// Sets the workers' summary `dashboard` shows (see [`Mux::new_dashboard`]).
+    fn set_status(&self, dashboard: &str, summary: &Summary) -> Result<()>;
+    /// For a dashboard program: the keys that bring the person back to it
+    /// (e.g. `Ctrl-b 0`), if the backend has any.
+    fn back_keys(&self) -> Option<String>;
+    /// For a dashboard program: whether the person is looking at it right
+    /// now (`None` if the backend can't tell).
+    fn dashboard_visible(&self) -> Option<bool>;
 }
