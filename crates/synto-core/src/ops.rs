@@ -143,9 +143,7 @@ impl Synto<Tmux> {
             .context(|| format!("create {}", home.root().display()))?;
         let config = Config::load_or_init(&home.config())?;
         let store = Store::open(&home.db())?;
-        let exe = std::env::current_exe()
-            .and_then(|exe| exe.canonicalize())
-            .context(|| "locate the synto binary".to_owned())?;
+        let exe = crate::exe::current().context(|| "locate the synto binary".to_owned())?;
         let mux = backend(&config)?;
         Ok(Synto::with_parts(home, config, store, mux, exe))
     }

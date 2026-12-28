@@ -5,6 +5,7 @@ pub mod agent;
 pub mod claude;
 pub mod config;
 mod error;
+pub mod exe;
 pub mod hook;
 pub mod ops;
 pub mod paths;

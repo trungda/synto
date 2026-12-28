@@ -83,7 +83,7 @@ fn maybe_auto_refresh(
     }
     let detail = serde_json::json!({ "context": context }).to_string();
     store.record_event(worker.id, "synto", "auto-refresh", Some(&detail))?;
-    let exe = std::env::current_exe()?;
+    let exe = synto_core::exe::current()?;
     spawn_refresh(&exe, home.root(), worker.id)?;
     Ok(())
 }

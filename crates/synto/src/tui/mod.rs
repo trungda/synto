@@ -49,7 +49,7 @@ const WHEEL_LINES: usize = 3;
 /// what a dashboard is (for tmux, a session of its own with the dashboard in
 /// its first window).
 pub fn launch(synto: &Synto, session: Option<String>, jump: Option<&str>) -> anyhow::Result<()> {
-    let exe = std::env::current_exe()?.canonicalize()?;
+    let exe = synto_core::exe::current()?;
     let dir = std::env::current_dir()?;
     let command = |name: &str| {
         let mut line = format!(
