@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::{Mux, MuxError, PaneInfo, PaneRef, Result, SpawnSpec};
+use crate::{Mux, MuxError, Result, SpawnSpec, Summary, TermInfo, TermRef};
 
 /// Oldest tmux synto supports (`new-window -e`, `paste-buffer -p`, `=name:`
 /// session targets).
@@ -23,7 +23,7 @@ static NEXT_BUFFER: AtomicU64 = AtomicU64::new(0);
 
 /// Session option holding the workers' summary that a dashboard's session
 /// shows in its status line.
-pub const STATUS_OPTION: &str = "@synto";
+const STATUS_OPTION: &str = "@synto";
 
 /// Name of the window that runs a dashboard.
 const DASHBOARD_WINDOW: &str = "dashboard";
@@ -36,7 +36,7 @@ fn buffer_name() -> String {
 
 /// tmux backend: every worker is a window in one tmux session that nobody
 /// attaches to. Each dashboard gets a tmux session of its own
-/// ([`Tmux::new_dashboard`]): the dashboard runs in its first window, and the
+/// ([`Mux::new_dashboard`]): the dashboard runs in its first window, and the
 /// workers it shows are *linked* into it, so the same window appears both
 /// there and in the workers' session. Two terminals never share a dashboard
 /// or drag each other from window to window, and closing a dashboard's
@@ -131,7 +131,7 @@ impl Tmux {
         dir: Option<&Path>,
         env: &[(String, String)],
         command: &str,
-    ) -> Result<PaneRef> {
+    ) -> Result<TermRef> {
         let dir = dir.map(|dir| dir.to_string_lossy());
         let env: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
         let target = self.session_target();
@@ -162,14 +162,192 @@ impl Tmux {
         }
     }
 
-    /// A new tmux session for one dashboard, named after synto's session
-    /// (`synto-dash-<pid>`), running `command(name)` in its first window, in
-    /// `dir`. With `status_line`, its status line shows [`STATUS_OPTION`]
-    /// and the keys back to the dashboard. Returns the session's name.
-    pub fn new_dashboard(
+    /// Links `windows` into dashboard session `name` and unlinks `unwanted`
+    /// from it; windows in neither list (e.g. a shell) are left alone.
+    fn link_windows(&self, name: &str, windows: &[&str], unwanted: &[&str]) -> Result<()> {
+        let target = format!("={name}:");
+        let linked = self.run(&["list-windows", "-t", &target, "-F", "#{window_id}"])?;
+        let linked: Vec<&str> = linked.lines().collect();
+        // Failures are ignored: a window can close between the listing and
+        // the change.
+        for window in windows {
+            if !linked.contains(window) {
+                let _ = self.run(&["link-window", "-d", "-s", window, "-t", &target]);
+            }
+        }
+        for window in unwanted {
+            if linked.contains(window) {
+                let _ = self.run(&["unlink-window", "-t", &format!("{target}{window}")]);
+            }
+        }
+        Ok(())
+    }
+
+    /// The keys that select the window holding `pane`, e.g. `Ctrl-b 0`.
+    fn keys_to(&self, pane: &str) -> Option<String> {
+        let prefix = self.run(&["show-options", "-gv", "prefix"]).ok()?;
+        let index = self
+            .run(&["display-message", "-p", "-t", pane, "#{window_index}"])
+            .ok()?;
+        prefix_keys(prefix.trim(), index.trim())
+    }
+
+    /// The pane this process runs in, if it runs inside this server.
+    fn own_pane(&self) -> Option<String> {
+        std::env::var("TMUX_PANE")
+            .ok()
+            .filter(|_| self.inside_this_server())
+    }
+
+    /// Whether `pane` (in any session of this server) is in the current
+    /// window of a session someone is attached to. `None` if tmux can't say.
+    fn pane_visible(&self, pane: &str) -> Option<bool> {
+        let shown = self
+            .run(&[
+                "display-message",
+                "-p",
+                "-t",
+                pane,
+                "#{&&:#{window_active},#{session_attached}}",
+            ])
+            .ok()?;
+        Some(shown.trim() == "1")
+    }
+
+    /// Whether synto is itself running inside a client of this tmux server.
+    fn inside_this_server(&self) -> bool {
+        let Ok(tmux) = std::env::var("TMUX") else {
+            return false;
+        };
+        let socket_path = tmux.split(',').next().unwrap_or_default();
+        let expected = self.socket.as_deref().unwrap_or("default");
+        socket_path.rsplit('/').next() == Some(expected)
+    }
+}
+
+impl Mux for Tmux {
+    fn spawn(&self, spec: &SpawnSpec<'_>) -> Result<TermRef> {
+        self.new_window(spec.name, Some(spec.dir), spec.env, spec.command)
+    }
+
+    fn instance(&self) -> Result<Option<String>> {
+        // The server's pid and start time: a restarted server (or a reused
+        // pid) never matches an earlier one.
+        let output = self.output(&["list-sessions", "-F", "#{pid}:#{start_time}"])?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .map(str::to_owned))
+    }
+
+    fn ensure_term(&self, name: &str, command: &str) -> Result<TermRef> {
+        if self.has_session()? {
+            let output = self.run(&[
+                "list-windows",
+                "-t",
+                &self.session_target(),
+                "-F",
+                "#{window_id} #{pane_id} #{window_name}",
+            ])?;
+            for line in output.lines() {
+                let mut parts = line.splitn(3, ' ');
+                if let (Some(window), Some(pane), Some(window_name)) =
+                    (parts.next(), parts.next(), parts.next())
+                    && window_name == name
+                {
+                    return Ok(term_ref(window, pane));
+                }
+            }
+        }
+        self.new_window(name, None, &[], command)
+    }
+
+    fn terms(&self) -> Result<Vec<TermInfo>> {
+        Ok(self.live_terms()?.1)
+    }
+
+    fn live_terms(&self) -> Result<(Option<String>, Vec<TermInfo>)> {
+        // One `list-panes -a` answers both: the server's pid and start time
+        // (as in `instance`) on every line, and synto's panes among all.
+        let output = self.output(&[
+            "list-panes",
+            "-a",
+            "-F",
+            "#{session_name}\t#{pid}:#{start_time}\t\
+             #{window_id} #{pane_id} #{pane_dead} #{pane_current_command}",
+        ])?;
+        if !output.status.success() {
+            // No server running.
+            return Ok((None, Vec::new()));
+        }
+        let output = String::from_utf8_lossy(&output.stdout);
+        let mut server = None;
+        let mut terms = Vec::new();
+        for line in output.lines().filter(|line| !line.trim().is_empty()) {
+            let mut fields = line.splitn(3, '\t');
+            let (Some(session), Some(id), Some(pane)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                return Err(parse_error(line));
+            };
+            server.get_or_insert_with(|| id.to_owned());
+            if session == self.session {
+                terms.push(parse_term_info(pane).ok_or_else(|| parse_error(line))?);
+            }
+        }
+        Ok((server, terms))
+    }
+
+    fn capture(&self, term: &TermRef, lines: usize) -> Result<String> {
+        let (_, pane) = split(term)?;
+        let start = format!("-{lines}");
+        let output = self.run(&["capture-pane", "-p", "-J", "-t", pane, "-S", &start])?;
+        Ok(output.trim_end().to_owned())
+    }
+
+    fn send_text(&self, term: &TermRef, text: &str) -> Result<()> {
+        let (_, pane) = split(term)?;
+        let buffer = buffer_name();
+        self.run(&["set-buffer", "-b", &buffer, "--", text])?;
+        // `-p` uses bracketed paste when the app asked for it, so multi-line
+        // messages arrive as one input instead of one submit per line. `-d`
+        // deletes the buffer once pasted.
+        if let Err(err) = self.run(&["paste-buffer", "-p", "-d", "-b", &buffer, "-t", pane]) {
+            let _ = self.run(&["delete-buffer", "-b", &buffer]);
+            return Err(err);
+        }
+        // Give the agent's TUI a moment to absorb the paste before submitting.
+        thread::sleep(Duration::from_millis(150));
+        self.run(&["send-keys", "-t", pane, "Enter"])?;
+        Ok(())
+    }
+
+    fn kill(&self, term: &TermRef) -> Result<()> {
+        let (window, pane) = split(term)?;
+        // Closing the window only sends SIGHUP to the pane's foreground
+        // process group. Wrappers that sandbox an agent (e.g. declawd) can
+        // survive that and leave the agent running with no window, so the
+        // pane's whole process tree is signalled too. It is collected first:
+        // once the pane's shell dies its children are reparented and the tree
+        // can no longer be walked.
+        let tree = self.pane_pid(pane).map(process_tree).unwrap_or_default();
+        self.run(&["kill-window", "-t", window])?;
+        terminate(&tree);
+        Ok(())
+    }
+
+    /// A tmux session of its own (`synto-dash-<pid>`), with the dashboard in
+    /// its first window. The workers' windows are linked in next to it
+    /// ([`Mux::sync_dashboard`]): a window can be in several sessions, so
+    /// each dashboard has its own current window, and closing it only
+    /// unlinks them.
+    fn new_dashboard(
         &self,
         dir: &Path,
-        command: impl Fn(&str) -> String,
+        command: &dyn Fn(&str) -> String,
         status_line: bool,
     ) -> Result<String> {
         let base = format!("{}-dash-{}", self.session, std::process::id());
@@ -183,6 +361,14 @@ impl Tmux {
             name = format!("{base}-{n}");
             n += 1;
         }
+        // However the dashboard ends, its session goes with it. A client
+        // that switched here from inside tmux goes back to its own session
+        // first (otherwise tmux detaches it).
+        let program = format!(
+            "{}; tmux switch-client -l 2>/dev/null; tmux kill-session -t {}",
+            command(&name),
+            sh_quote(&format!("={name}:"))
+        );
         let dir = dir.to_string_lossy();
         let output = self.run(&[
             "new-session",
@@ -196,14 +382,14 @@ impl Tmux {
             "-P",
             "-F",
             "#{pane_id}",
-            &command(&name),
+            &program,
         ])?;
         let target = format!("={name}:");
         // The default shows the session's generated name.
         let left = format!("[{}] ", self.session);
         self.run(&["set-option", "-t", &target, "status-left", &left])?;
         if status_line {
-            let keys = self.back_keys(output.trim()).unwrap_or_default();
+            let keys = self.keys_to(output.trim()).unwrap_or_default();
             let right = format!("#{{{STATUS_OPTION}}}{keys} dashboard ");
             self.run(&["set-option", "-t", &target, "status-right", &right])?;
             self.run(&["set-option", "-t", &target, "status-right-length", "120"])?;
@@ -211,12 +397,11 @@ impl Tmux {
         Ok(name)
     }
 
-    /// Takes this terminal to dashboard session `name`. Inside this server
-    /// the current client switches to it (`None`), and the dashboard lives
-    /// until it quits; otherwise this returns the command that attaches the
+    /// Inside this server the current client switches to the dashboard,
+    /// which lives until it quits; otherwise the command attaches this
     /// terminal until the user detaches, which also ends the dashboard.
-    pub fn enter_dashboard(&self, name: &str) -> Result<Option<Command>> {
-        let target = format!("={name}:");
+    fn enter_dashboard(&self, dashboard: &str) -> Result<Option<Command>> {
+        let target = format!("={dashboard}:");
         if self.inside_this_server() {
             self.run(&["switch-client", "-t", &target])?;
             return Ok(None);
@@ -232,215 +417,97 @@ impl Tmux {
         Ok(Some(command))
     }
 
-    /// Ends dashboard session `name` (its linked windows live on).
-    pub fn close_dashboard(&self, name: &str) -> Result<()> {
-        self.run(&["kill-session", "-t", &format!("={name}:")])?;
+    fn close_dashboard(&self, dashboard: &str) -> Result<()> {
+        self.run(&["kill-session", "-t", &format!("={dashboard}:")])?;
         Ok(())
     }
 
-    /// Links `windows` into dashboard session `name` and unlinks `unwanted`
-    /// from it; windows in neither list (e.g. a shell) are left alone.
-    pub fn link_windows(&self, name: &str, windows: &[String], unwanted: &[String]) -> Result<()> {
-        let target = format!("={name}:");
-        let linked = self.run(&["list-windows", "-t", &target, "-F", "#{window_id}"])?;
-        let linked: Vec<&str> = linked.lines().collect();
-        // Failures are ignored: a window can close between the listing and
-        // the change.
-        for window in windows {
-            if !linked.contains(&window.as_str()) {
-                let _ = self.run(&["link-window", "-d", "-s", window, "-t", &target]);
-            }
-        }
-        for window in unwanted {
-            if linked.contains(&window.as_str()) {
-                let _ = self.run(&["unlink-window", "-t", &format!("{target}{window}")]);
-            }
-        }
-        Ok(())
+    fn sync_dashboard(&self, dashboard: &str, shown: &[TermRef], hidden: &[TermRef]) -> Result<()> {
+        self.link_windows(dashboard, &windows(shown)?, &windows(hidden)?)
     }
 
-    /// Shows `pane` in dashboard session `name`, linking its window first.
-    pub fn show(&self, name: &str, pane: &PaneRef) -> Result<()> {
-        self.link_windows(name, std::slice::from_ref(&pane.window), &[])?;
-        let window = format!("={name}:{}", pane.window);
+    fn show(&self, dashboard: &str, term: &TermRef) -> Result<()> {
+        let (window, pane) = split(term)?;
+        self.link_windows(dashboard, &[window], &[])?;
+        let target = format!("={dashboard}:{window}");
         self.run(&[
             "select-window",
             "-t",
-            &window,
+            &target,
             ";",
             "select-pane",
             "-t",
-            &pane.pane,
+            pane,
         ])?;
         Ok(())
     }
 
-    /// Sets the workers' summary ([`STATUS_OPTION`]) shown by dashboard
-    /// session `name`.
-    pub fn set_status(&self, name: &str, text: &str) -> Result<()> {
+    fn set_status(&self, dashboard: &str, summary: &Summary) -> Result<()> {
         self.run(&[
             "set-option",
             "-t",
-            &format!("={name}:"),
+            &format!("={dashboard}:"),
             STATUS_OPTION,
-            text,
+            &status_text(summary),
         ])?;
         Ok(())
     }
 
-    /// The keys that select the window holding `pane`, e.g. `Ctrl-b 0`.
-    pub fn back_keys(&self, pane: &str) -> Option<String> {
-        let prefix = self.run(&["show-options", "-gv", "prefix"]).ok()?;
-        let index = self
-            .run(&["display-message", "-p", "-t", pane, "#{window_index}"])
-            .ok()?;
-        prefix_keys(prefix.trim(), index.trim())
+    fn back_keys(&self) -> Option<String> {
+        self.keys_to(&self.own_pane()?)
     }
 
-    /// Whether `pane` (in any session of this server) is in the current
-    /// window of a session someone is attached to. `None` if tmux can't say.
-    pub fn pane_visible(&self, pane: &str) -> Option<bool> {
-        let shown = self
-            .run(&[
-                "display-message",
-                "-p",
-                "-t",
-                pane,
-                "#{&&:#{window_active},#{session_attached}}",
-            ])
-            .ok()?;
-        Some(shown.trim() == "1")
-    }
-
-    /// Whether synto is itself running inside a client of this tmux server.
-    pub fn inside_this_server(&self) -> bool {
-        let Ok(tmux) = std::env::var("TMUX") else {
-            return false;
-        };
-        let socket_path = tmux.split(',').next().unwrap_or_default();
-        let expected = self.socket.as_deref().unwrap_or("default");
-        socket_path.rsplit('/').next() == Some(expected)
+    fn dashboard_visible(&self) -> Option<bool> {
+        self.pane_visible(&self.own_pane()?)
     }
 }
 
-impl Mux for Tmux {
-    fn spawn(&self, spec: &SpawnSpec<'_>) -> Result<PaneRef> {
-        self.new_window(spec.name, Some(spec.dir), spec.env, spec.command)
+/// The summary that starts a dashboard's status line, before the key back:
+/// `◉ 2 need you · ● 3 running · ○ 1 idle │ `, in tmux style markup. Empty
+/// when nothing is live.
+fn status_text(summary: &Summary) -> String {
+    let mut parts = Vec::new();
+    if summary.waiting > 0 {
+        parts.push(format!(
+            "#[fg=yellow,bold]◉ {} need you#[default]",
+            summary.waiting
+        ));
     }
+    if summary.running > 0 {
+        parts.push(format!("● {} running", summary.running));
+    }
+    if summary.idle > 0 {
+        parts.push(format!("○ {} idle", summary.idle));
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    format!("{} │ ", parts.join(" · "))
+}
 
-    fn server_id(&self) -> Result<Option<String>> {
-        // The server's pid and start time: a restarted server (or a reused
-        // pid) never matches an earlier one.
-        let output = self.output(&["list-sessions", "-F", "#{pid}:#{start_time}"])?;
-        if !output.status.success() {
-            return Ok(None);
-        }
-        Ok(String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .next()
-            .map(str::to_owned))
-    }
+/// A tmux terminal reference: `<window id> <pane id>`.
+fn term_ref(window: &str, pane: &str) -> TermRef {
+    TermRef::new(format!("{window} {pane}"))
+}
 
-    fn ensure_window(&self, name: &str, command: &str) -> Result<PaneRef> {
-        if self.has_session()? {
-            let output = self.run(&[
-                "list-windows",
-                "-t",
-                &self.session_target(),
-                "-F",
-                "#{window_name} #{window_id} #{pane_id}",
-            ])?;
-            for line in output.lines() {
-                let mut parts = line.rsplitn(3, ' ');
-                let (Some(pane), Some(window), Some(window_name)) =
-                    (parts.next(), parts.next(), parts.next())
-                else {
-                    continue;
-                };
-                if window_name == name {
-                    return Ok(PaneRef {
-                        window: window.to_owned(),
-                        pane: pane.to_owned(),
-                    });
-                }
-            }
-        }
-        self.new_window(name, None, &[], command)
-    }
+/// The window and pane ids in a [`term_ref`].
+fn split(term: &TermRef) -> Result<(&str, &str)> {
+    term.as_str()
+        .split_once(' ')
+        .ok_or_else(|| MuxError::Parse {
+            cmd: "terminal reference".to_owned(),
+            output: term.to_string(),
+        })
+}
 
-    fn panes(&self) -> Result<Vec<PaneInfo>> {
-        Ok(self.live_panes()?.1)
-    }
+/// The window ids in `terms`.
+fn windows(terms: &[TermRef]) -> Result<Vec<&str>> {
+    terms.iter().map(|term| Ok(split(term)?.0)).collect()
+}
 
-    fn live_panes(&self) -> Result<(Option<String>, Vec<PaneInfo>)> {
-        // One `list-panes -a` answers both: the server's pid and start time
-        // (as in `server_id`) on every line, and synto's panes among all.
-        let output = self.output(&[
-            "list-panes",
-            "-a",
-            "-F",
-            "#{session_name}\t#{pid}:#{start_time}\t\
-             #{window_id} #{pane_id} #{pane_dead} #{pane_current_command}",
-        ])?;
-        if !output.status.success() {
-            // No server running.
-            return Ok((None, Vec::new()));
-        }
-        let output = String::from_utf8_lossy(&output.stdout);
-        let mut server = None;
-        let mut panes = Vec::new();
-        for line in output.lines().filter(|line| !line.trim().is_empty()) {
-            let mut fields = line.splitn(3, '\t');
-            let (Some(session), Some(id), Some(pane)) =
-                (fields.next(), fields.next(), fields.next())
-            else {
-                return Err(parse_error(line));
-            };
-            server.get_or_insert_with(|| id.to_owned());
-            if session == self.session {
-                panes.push(parse_pane_info(pane).ok_or_else(|| parse_error(line))?);
-            }
-        }
-        Ok((server, panes))
-    }
-
-    fn capture(&self, pane: &str, lines: usize) -> Result<String> {
-        let start = format!("-{lines}");
-        let output = self.run(&["capture-pane", "-p", "-J", "-t", pane, "-S", &start])?;
-        Ok(output.trim_end().to_owned())
-    }
-
-    fn send_text(&self, pane: &PaneRef, text: &str) -> Result<()> {
-        let buffer = buffer_name();
-        self.run(&["set-buffer", "-b", &buffer, "--", text])?;
-        // `-p` uses bracketed paste when the app asked for it, so multi-line
-        // messages arrive as one input instead of one submit per line. `-d`
-        // deletes the buffer once pasted.
-        if let Err(err) = self.run(&["paste-buffer", "-p", "-d", "-b", &buffer, "-t", &pane.pane]) {
-            let _ = self.run(&["delete-buffer", "-b", &buffer]);
-            return Err(err);
-        }
-        // Give the agent's TUI a moment to absorb the paste before submitting.
-        thread::sleep(Duration::from_millis(150));
-        self.run(&["send-keys", "-t", &pane.pane, "Enter"])?;
-        Ok(())
-    }
-
-    fn kill(&self, pane: &PaneRef) -> Result<()> {
-        // Closing the window only sends SIGHUP to the pane's foreground
-        // process group. Wrappers that sandbox an agent (e.g. declawd) can
-        // survive that and leave the agent running with no window, so the
-        // pane's whole process tree is signalled too. It is collected first:
-        // once the pane's shell dies its children are reparented and the tree
-        // can no longer be walked.
-        let tree = self
-            .pane_pid(&pane.pane)
-            .map(process_tree)
-            .unwrap_or_default();
-        self.run(&["kill-window", "-t", &pane.window])?;
-        terminate(&tree);
-        Ok(())
-    }
+/// `value` single-quoted for `sh`.
+fn sh_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
 }
 
 /// `root` and all its descendants, parents first, one `pgrep -P` per level.
@@ -531,13 +598,10 @@ fn parse_version(output: &str) -> Option<(u32, u32)> {
 }
 
 /// Parses `#{window_id} #{pane_id}` output.
-fn parse_pane(output: String, cmd: &str) -> Result<PaneRef> {
+fn parse_pane(output: String, cmd: &str) -> Result<TermRef> {
     let mut parts = output.split_whitespace();
     match (parts.next(), parts.next()) {
-        (Some(window), Some(pane)) => Ok(PaneRef {
-            window: window.to_owned(),
-            pane: pane.to_owned(),
-        }),
+        (Some(window), Some(pane)) => Ok(term_ref(window, pane)),
         _ => Err(MuxError::Parse {
             cmd: cmd.to_owned(),
             output,
@@ -565,12 +629,11 @@ fn prefix_keys(prefix: &str, key: &str) -> Option<String> {
 }
 
 /// `#{window_id} #{pane_id} #{pane_dead} #{pane_current_command}`.
-fn parse_pane_info(line: &str) -> Option<PaneInfo> {
+fn parse_term_info(line: &str) -> Option<TermInfo> {
     let mut parts = line.splitn(4, ' ');
     let (window, pane, dead) = (parts.next()?, parts.next()?, parts.next()?);
-    Some(PaneInfo {
-        window: window.to_owned(),
-        pane: pane.to_owned(),
+    Some(TermInfo {
+        term: term_ref(window, pane),
         dead: dead == "1",
         current_command: parts.next().unwrap_or_default().to_owned(),
     })
@@ -642,7 +705,7 @@ mod tests {
             return;
         };
         let tmux = &server.0;
-        assert!(tmux.panes().unwrap().is_empty());
+        assert!(tmux.terms().unwrap().is_empty());
 
         let dir = tempfile::tempdir().unwrap();
         let env = [("SYNTO_TEST_VAR".to_owned(), "hello-env".to_owned())];
@@ -654,16 +717,17 @@ mod tests {
                 env: &env,
             })
             .unwrap();
-        assert!(pane.window.starts_with('@') && pane.pane.starts_with('%'));
-        assert!(tmux.panes().unwrap().iter().any(|p| p.pane == pane.pane));
+        let (window, pane_id) = split(&pane).unwrap();
+        assert!(window.starts_with('@') && pane_id.starts_with('%'));
+        assert!(tmux.terms().unwrap().iter().any(|p| p.term == pane));
 
         assert!(wait_for(|| tmux
-            .capture(&pane.pane, 50)
+            .capture(&pane, 50)
             .unwrap()
             .contains("hello-env")));
         tmux.send_text(&pane, "ping-from-synto").unwrap();
         assert!(wait_for(|| {
-            tmux.capture(&pane.pane, 50)
+            tmux.capture(&pane, 50)
                 .unwrap()
                 .matches("ping-from-synto")
                 .count()
@@ -671,7 +735,7 @@ mod tests {
         }));
 
         tmux.kill(&pane).unwrap();
-        assert!(!tmux.panes().unwrap().iter().any(|p| p.pane == pane.pane));
+        assert!(!tmux.terms().unwrap().iter().any(|p| p.term == pane));
     }
 
     #[test]
@@ -681,7 +745,7 @@ mod tests {
         };
         let tmux = &server.0;
         let dir = tempfile::tempdir().unwrap();
-        let panes: Vec<PaneRef> = ["a", "b", "c"]
+        let panes: Vec<TermRef> = ["a", "b", "c"]
             .iter()
             .map(|name| {
                 tmux.spawn(&SpawnSpec {
@@ -708,10 +772,10 @@ mod tests {
         for (i, pane) in panes.iter().enumerate() {
             let own = format!("msg-for-{i}-{}", SENDS - 1);
             assert!(
-                wait_for(|| tmux.capture(&pane.pane, 100).unwrap().contains(&own)),
+                wait_for(|| tmux.capture(pane, 100).unwrap().contains(&own)),
                 "pane {i} never got its last message"
             );
-            let screen = tmux.capture(&pane.pane, 100).unwrap();
+            let screen = tmux.capture(pane, 100).unwrap();
             for other in (0..panes.len()).filter(|&j| j != i) {
                 assert!(
                     !screen.contains(&format!("msg-for-{other}-")),
@@ -759,33 +823,47 @@ mod tests {
     }
 
     #[test]
-    fn server_id_is_stable_per_server() {
+    fn instance_is_stable_per_server() {
         let Some(server) = server("server-id") else {
             return;
         };
         let tmux = &server.0;
-        assert_eq!(tmux.server_id().unwrap(), None);
-        tmux.ensure_window("dash", "cat").unwrap();
-        let id = tmux.server_id().unwrap().unwrap();
+        assert_eq!(tmux.instance().unwrap(), None);
+        tmux.ensure_term("dash", "cat").unwrap();
+        let id = tmux.instance().unwrap().unwrap();
         assert!(id.contains(':'), "{id}");
-        assert_eq!(tmux.server_id().unwrap(), Some(id.clone()));
-        let (live_id, panes) = tmux.live_panes().unwrap();
+        assert_eq!(tmux.instance().unwrap(), Some(id.clone()));
+        let (live_id, panes) = tmux.live_terms().unwrap();
         assert_eq!(live_id, Some(id));
-        assert_eq!(panes, tmux.panes().unwrap());
+        assert_eq!(panes, tmux.terms().unwrap());
         assert_eq!(panes.len(), 1);
     }
 
     #[test]
-    fn ensure_window_creates_once() {
+    fn ensure_term_creates_once() {
         let Some(server) = server("ensure") else {
             return;
         };
         let tmux = &server.0;
-        let first = tmux.ensure_window("dash", "cat").unwrap();
-        assert_eq!(tmux.ensure_window("dash", "cat").unwrap(), first);
-        let other = tmux.ensure_window("other window", "cat").unwrap();
+        let first = tmux.ensure_term("dash", "cat").unwrap();
+        assert_eq!(tmux.ensure_term("dash", "cat").unwrap(), first);
+        let other = tmux.ensure_term("other window", "cat").unwrap();
         assert_ne!(other, first);
-        assert_eq!(tmux.ensure_window("other window", "cat").unwrap(), other);
+        assert_eq!(tmux.ensure_term("other window", "cat").unwrap(), other);
+    }
+
+    #[test]
+    fn status_text_counts_what_needs_attention() {
+        let summary = Summary {
+            waiting: 1,
+            running: 2,
+            idle: 1,
+        };
+        assert_eq!(
+            status_text(&summary),
+            "#[fg=yellow,bold]◉ 1 need you#[default] · ● 2 running · ○ 1 idle │ "
+        );
+        assert_eq!(status_text(&Summary::default()), "");
     }
 
     #[test]
@@ -829,14 +907,14 @@ mod tests {
             return;
         };
         let tmux = &server.0;
-        let a = tmux.ensure_window("a", "cat").unwrap();
-        let b = tmux.ensure_window("b", "cat").unwrap();
+        let a = tmux.ensure_term("a", "cat").unwrap();
+        let b = tmux.ensure_term("b", "cat").unwrap();
         let dir = tempfile::tempdir().unwrap();
         let one = tmux
-            .new_dashboard(dir.path(), |name| format!("echo {name}; cat"), true)
+            .new_dashboard(dir.path(), &|name| format!("echo {name}; cat"), true)
             .unwrap();
         let two = tmux
-            .new_dashboard(dir.path(), |_| "cat".to_owned(), false)
+            .new_dashboard(dir.path(), &|_| "cat".to_owned(), false)
             .unwrap();
         assert!(one.starts_with("synto-test-dash-"), "{one}");
         assert_ne!(one, two);
@@ -848,22 +926,25 @@ mod tests {
 
         // Each dashboard links its own workers; the workers' session is
         // unchanged and still lists each pane once.
-        tmux.link_windows(&one, &[a.window.clone(), b.window.clone()], &[])
+        tmux.sync_dashboard(&one, &[a.clone(), b.clone()], &[])
             .unwrap();
         tmux.show(&two, &b).unwrap();
         assert_eq!(windows(tmux, &one), ["dashboard", "a", "b"]);
         assert_eq!(windows(tmux, &two), ["dashboard", "b"]);
-        assert_eq!(tmux.panes().unwrap().len(), 2);
-        tmux.link_windows(
-            &one,
-            std::slice::from_ref(&b.window),
-            std::slice::from_ref(&a.window),
-        )
-        .unwrap();
+        assert_eq!(tmux.terms().unwrap().len(), 2);
+        tmux.sync_dashboard(&one, std::slice::from_ref(&b), std::slice::from_ref(&a))
+            .unwrap();
         assert_eq!(windows(tmux, &one), ["dashboard", "b"]);
 
-        tmux.set_status(&one, "hello").unwrap();
-        assert_eq!(shown(tmux, &one), "hello");
+        tmux.set_status(
+            &one,
+            &Summary {
+                running: 1,
+                ..Summary::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(shown(tmux, &one), "● 1 running │");
         assert_eq!(shown(tmux, &two), "");
         let right = tmux
             .run(&[

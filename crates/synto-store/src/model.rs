@@ -65,12 +65,12 @@ impl FromStr for Status {
     }
 }
 
-/// A worker row: one agent running in one directory in one tmux pane.
+/// A worker row: one agent running in one directory in one terminal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Worker {
     /// Internal identity, assigned by SQLite.
     pub id: i64,
-    /// Stable name for paths, branches and tmux windows (`survey-hnsw-12`).
+    /// Stable name for paths, branches and terminals (`survey-hnsw-12`).
     pub handle: String,
     /// Editable display name; `None` shows the handle.
     pub title: Option<String>,
@@ -85,11 +85,11 @@ pub struct Worker {
     pub repo: Option<String>,
     pub branch: Option<String>,
     pub base_ref: Option<String>,
-    pub tmux_window: Option<String>,
-    pub tmux_pane: Option<String>,
-    /// Identity of the tmux server holding the pane (`None` until it first
+    /// The terminal the agent runs in, as the terminal backend names it.
+    pub term: Option<String>,
+    /// The backend instance holding the terminal (`None` until it first
     /// runs).
-    pub tmux_server: Option<String>,
+    pub term_instance: Option<String>,
     pub status: Status,
     pub exit_code: Option<i64>,
     pub session_id: Option<String>,

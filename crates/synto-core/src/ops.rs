@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use synto_mux::{Mux, PaneInfo, PaneRef, SpawnSpec, Tmux};
+use synto_mux::{Mux, SpawnSpec, TermInfo, TermRef, Tmux};
 use synto_store::{
     Caps, HandleSpec, Location, NewWorker, SessionInfo, Status, Store, Worker, now_millis,
 };
@@ -51,8 +51,8 @@ const CLAUDE_LOCAL_SETTINGS_FILE: &str = ".claude/settings.local.json";
 /// Where [`Synto::open_editor`] opened the editor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Opened {
-    /// A terminal editor, in a new window of synto's session.
-    Window(PaneRef),
+    /// A terminal editor, in a terminal of its own.
+    Terminal(TermRef),
     /// A GUI editor, launched in the background.
     Background,
 }
@@ -118,6 +118,23 @@ pub struct Synto<M: Mux = Tmux> {
     exe: PathBuf,
 }
 
+/// The terminal backend `config.backend` names, checked to be usable. The
+/// only place synto names a backend: everything else is generic over [`Mux`].
+fn backend(config: &Config) -> Result<Tmux> {
+    match config.backend.as_str() {
+        "tmux" => {
+            Tmux::check_installed()?;
+            Ok(Tmux::new(
+                config.tmux.socket.clone(),
+                config.tmux.session.clone(),
+            ))
+        }
+        other => Err(Error::Invalid(format!(
+            "unknown backend `{other}` in config.toml (available: tmux)"
+        ))),
+    }
+}
+
 impl Synto<Tmux> {
     /// Opens synto's home (creating it and a default config on first use).
     pub fn open() -> Result<Self> {
@@ -129,10 +146,12 @@ impl Synto<Tmux> {
         let exe = std::env::current_exe()
             .and_then(|exe| exe.canonicalize())
             .context(|| "locate the synto binary".to_owned())?;
-        let mux = Tmux::new(config.tmux.socket.clone(), config.tmux.session.clone());
+        let mux = backend(&config)?;
         Ok(Synto::with_parts(home, config, store, mux, exe))
     }
+}
 
+impl<M: Mux + Clone> Synto<M> {
     /// Another handle on the same home with its own database connection, for
     /// a background thread.
     pub fn reopen(&self) -> Result<Self> {
@@ -377,7 +396,7 @@ impl<M: Mux> Synto<M> {
         dir: &Path,
         ctx: &LaunchContext<'_>,
         mode: LaunchMode,
-    ) -> Result<PaneRef> {
+    ) -> Result<TermRef> {
         let command = pane_command(&agent_command(agent, ctx, mode), ctx);
         let mut env = vec![
             (WORKER_ENV.to_owned(), worker.id.to_string()),
@@ -391,22 +410,22 @@ impl<M: Mux> Synto<M> {
         if let Ok(path) = std::env::var("PATH") {
             env.push(("PATH".to_owned(), path));
         }
-        let pane = self.mux.spawn(&SpawnSpec {
+        let term = self.mux.spawn(&SpawnSpec {
             name: &worker.handle,
             dir,
             command: &command,
             env: &env,
         })?;
-        let server = self.mux.server_id()?;
+        let instance = self.mux.instance()?;
         self.store
-            .set_tmux(worker.id, &pane.window, &pane.pane, server.as_deref())?;
+            .set_term(worker.id, term.as_str(), instance.as_deref())?;
         let status = if reports_status(agent) {
             Status::Starting
         } else {
             Status::Running
         };
         self.store.set_status(worker.id, status, None)?;
-        Ok(pane)
+        Ok(term)
     }
 
     /// Fails if a child of `parent` would be nested deeper than
@@ -431,34 +450,34 @@ impl<M: Mux> Synto<M> {
         Ok(())
     }
 
-    /// Brings stored statuses in line with the panes that actually exist.
+    /// Brings stored statuses in line with the terminals that actually exist.
     pub fn reconcile(&self) -> Result<()> {
-        self.reconcile_panes().map(drop)
+        self.reconcile_terms().map(drop)
     }
 
-    /// [`Synto::reconcile`], returning the panes of synto's session it saw.
-    pub fn reconcile_panes(&self) -> Result<Vec<PaneInfo>> {
-        let live = self.live_panes()?;
+    /// [`Synto::reconcile`], returning synto's terminals it saw.
+    pub fn reconcile_terms(&self) -> Result<Vec<TermInfo>> {
+        let live = self.live_terms()?;
         for worker in self.store.list_workers()? {
-            if !worker.status.is_live() || worker.tmux_pane.is_none() {
+            if !worker.status.is_live() || worker.term.is_none() {
                 continue;
             }
             match live.get(&worker) {
-                Some(pane) if !pane.dead => self.status_from_transcript(&worker)?,
+                Some(term) if !term.dead => self.status_from_transcript(&worker)?,
                 None => {
                     self.store.set_status(worker.id, Status::Killed, None)?;
                     self.store
-                        .record_event(worker.id, "synto", "pane-gone", None)?;
+                        .record_event(worker.id, "synto", "term-gone", None)?;
                 }
-                Some(pane) if pane.dead => {
+                Some(term) if term.dead => {
                     self.store.set_status(worker.id, Status::Exited, None)?;
                     self.store
-                        .record_event(worker.id, "synto", "pane-dead", None)?;
+                        .record_event(worker.id, "synto", "term-dead", None)?;
                 }
                 Some(_) => {}
             }
         }
-        Ok(live.panes.into_values().collect())
+        Ok(live.terms.into_values().collect())
     }
 
     /// Status fallback for Claude workers whose hooks never reported in (they
@@ -518,20 +537,18 @@ impl<M: Mux> Synto<M> {
         Ok(self.store.require_worker(worker.id)?)
     }
 
-    /// The worker's pane, if it still exists.
-    pub fn pane(&self, worker: &Worker) -> Result<Option<PaneRef>> {
-        let (Some(window), Some(pane)) = (&worker.tmux_window, &worker.tmux_pane) else {
+    /// The worker's terminal, if it still exists.
+    pub fn term(&self, worker: &Worker) -> Result<Option<TermRef>> {
+        let Some(term) = &worker.term else {
             return Ok(None);
         };
-        let exists = self.live_panes()?.get(worker).is_some();
-        Ok(exists.then(|| PaneRef {
-            window: window.clone(),
-            pane: pane.clone(),
-        }))
+        let exists = self.live_terms()?.get(worker).is_some();
+        Ok(exists.then(|| TermRef::new(term.clone())))
     }
 
-    /// Resumes every worker whose pane disappeared without the user stopping it
-    /// (the tmux server died, e.g. a crash or reboot), oldest first. Workers
+    /// Resumes every worker whose terminal disappeared without the user
+    /// stopping it (the terminal backend died, e.g. a crash or reboot), oldest
+    /// first. Workers
     /// stopped with `stop` stay stopped. Each result is paired with the worker's
     /// handle so one failure doesn't hide the rest. `session` limits it to
     /// one synto session.
@@ -548,7 +565,7 @@ impl<M: Mux> Synto<M> {
                 .store
                 .recent_events(worker.id, 1)?
                 .first()
-                .is_some_and(|event| event.kind == "pane-gone");
+                .is_some_and(|event| event.kind == "term-gone");
             if lost {
                 results.push((worker.handle.clone(), self.resume(&worker.handle)));
             }
@@ -556,22 +573,22 @@ impl<M: Mux> Synto<M> {
         Ok(results)
     }
 
-    fn require_pane(&self, worker: &Worker) -> Result<PaneRef> {
-        self.pane(worker)?.ok_or_else(|| {
+    fn require_term(&self, worker: &Worker) -> Result<TermRef> {
+        self.term(worker)?.ok_or_else(|| {
             Error::Invalid(format!(
-                "worker `{}` has no open pane (try `synto resume {}`)",
+                "worker `{}` has no open terminal (try `synto resume {}`)",
                 worker.handle, worker.handle
             ))
         })
     }
 
     pub fn capture(&self, worker: &Worker, lines: usize) -> Result<String> {
-        let pane = self.require_pane(worker)?;
-        Ok(self.mux.capture(&pane.pane, lines)?)
+        let term = self.require_term(worker)?;
+        Ok(self.mux.capture(&term, lines)?)
     }
 
     /// Opens `dir` (one of `worker`'s directories) in the configured editor: a
-    /// terminal editor in a new window named `edit/<handle>`, a GUI editor in
+    /// terminal editor in a new terminal named `edit/<handle>`, a GUI editor in
     /// the background.
     pub fn open_editor(&self, worker: &Worker, dir: &Path) -> Result<Opened> {
         let (editor, terminal) = self.config.editor.resolve();
@@ -581,13 +598,13 @@ impl<M: Mux> Synto<M> {
                 .map(|path| ("PATH".to_owned(), path))
                 .into_iter()
                 .collect();
-            let pane = self.mux.spawn(&SpawnSpec {
+            let term = self.mux.spawn(&SpawnSpec {
                 name: &format!("edit/{}", worker.handle),
                 dir,
                 command: &command,
                 env: &env,
             })?;
-            return Ok(Opened::Window(pane));
+            return Ok(Opened::Terminal(term));
         }
         // Backgrounded by the shell so a long-running GUI process is never
         // left for synto to reap.
@@ -604,17 +621,17 @@ impl<M: Mux> Synto<M> {
         Ok(Opened::Background)
     }
 
-    /// A shell in `dir` (one of `worker`'s directories), in a window named
+    /// A shell in `dir` (one of `worker`'s directories), in a terminal named
     /// `sh/<handle>` next to the agent's: created on first use, the same one
     /// afterwards.
-    pub fn open_shell(&self, worker: &Worker, dir: &Path) -> Result<PaneRef> {
+    pub fn open_shell(&self, worker: &Worker, dir: &Path) -> Result<TermRef> {
         let command = format!(
             "cd {} && exec \"${{SHELL:-/bin/sh}}\"",
             quote(&path_string(dir))
         );
         Ok(self
             .mux
-            .ensure_window(&format!("sh/{}", worker.handle), &command)?)
+            .ensure_term(&format!("sh/{}", worker.handle), &command)?)
     }
 
     /// Records PRs for a worker; `true` if any was new.
@@ -640,18 +657,18 @@ impl<M: Mux> Synto<M> {
 
     pub fn send(&self, key: &str, text: &str) -> Result<()> {
         let worker = self.worker(key)?;
-        let pane = self.require_pane(&worker)?;
-        self.mux.send_text(&pane, text)?;
+        let term = self.require_term(&worker)?;
+        self.mux.send_text(&term, text)?;
         self.store
             .record_event(worker.id, "user", "message", None)?;
         Ok(())
     }
 
-    /// Kills the worker's pane. The worker, its directory and worktree stay.
+    /// Kills the worker's terminal. The worker, its directory and worktree stay.
     pub fn stop(&self, key: &str) -> Result<()> {
         let worker = self.worker(key)?;
-        if let Some(pane) = self.pane(&worker)? {
-            self.mux.kill(&pane)?;
+        if let Some(term) = self.term(&worker)? {
+            self.mux.kill(&term)?;
         }
         if worker.status.is_live() {
             self.store
@@ -661,17 +678,17 @@ impl<M: Mux> Synto<M> {
         Ok(())
     }
 
-    /// Restarts the agent's conversation in a fresh pane. A worker that is
+    /// Restarts the agent's conversation in a fresh terminal. A worker that is
     /// still running is returned unchanged.
     pub fn resume(&self, key: &str) -> Result<Worker> {
         let worker = self.worker(key)?;
-        let pane = self.pane(&worker)?;
-        if worker.status.is_live() && pane.is_some() {
+        let term = self.term(&worker)?;
+        if worker.status.is_live() && term.is_some() {
             return Ok(worker);
         }
-        if let Some(pane) = pane {
+        if let Some(term) = term {
             // The agent exited and only synto's fallback shell is left.
-            self.mux.kill(&pane)?;
+            self.mux.kill(&term)?;
         }
         let agent = self.config.agent(&worker.agent)?.clone();
         let worker_dir = PathBuf::from(&worker.worker_dir);
@@ -755,7 +772,7 @@ impl<M: Mux> Synto<M> {
         agent: &AgentConfig,
         opts: RefreshOptions,
     ) -> Result<Worker> {
-        let live = worker.status.is_live() && self.pane(worker)?.is_some();
+        let live = worker.status.is_live() && self.term(worker)?.is_some();
         if live && !opts.now {
             self.wait_for(worker, "finish its turn", |w| w.status == Status::Idle)?;
             let notes = notes_file(Path::new(&worker.worker_dir));
@@ -813,11 +830,11 @@ impl<M: Mux> Synto<M> {
             })
     }
 
-    /// Kills the worker's pane and starts a new conversation (a new session
+    /// Kills the worker's terminal and starts a new conversation (a new session
     /// id) whose first prompt points at the notes and the old transcript.
     fn restart_fresh(&self, worker: &Worker, agent: &AgentConfig) -> Result<Worker> {
-        if let Some(pane) = self.pane(worker)? {
-            self.mux.kill(&pane)?;
+        if let Some(term) = self.term(worker)? {
+            self.mux.kill(&term)?;
         }
         let worker_dir = PathBuf::from(&worker.worker_dir);
         let outputs = outputs_dir(&worker_dir);
@@ -896,15 +913,15 @@ impl<M: Mux> Synto<M> {
     /// Deletes the worker: pane, worktree, synto's worker directory and its row.
     pub fn remove(&self, key: &str, opts: RemoveOptions) -> Result<()> {
         let worker = self.worker(key)?;
-        let pane = self.pane(&worker)?;
-        if worker.status.is_live() && pane.is_some() && !opts.force {
+        let term = self.term(&worker)?;
+        if worker.status.is_live() && term.is_some() && !opts.force {
             return Err(Error::Invalid(format!(
                 "worker `{}` is {}; stop it first or pass --force",
                 worker.handle, worker.status
             )));
         }
-        if let Some(pane) = pane {
-            self.mux.kill(&pane)?;
+        if let Some(term) = term {
+            self.mux.kill(&term)?;
         }
         if let Some(repo) = &worker.repo {
             let dir = Path::new(&worker.dir);
@@ -936,34 +953,34 @@ impl<M: Mux> Synto<M> {
         worktree::diff(Path::new(&worker.dir), base)
     }
 
-    fn live_panes(&self) -> Result<LivePanes> {
-        let (server, panes) = self.mux.live_panes()?;
-        Ok(LivePanes {
-            server,
-            panes: panes
+    fn live_terms(&self) -> Result<LiveTerms> {
+        let (instance, terms) = self.mux.live_terms()?;
+        Ok(LiveTerms {
+            instance,
+            terms: terms
                 .into_iter()
-                .map(|pane| (pane.pane.clone(), pane))
+                .map(|info| (info.term.as_str().to_owned(), info))
                 .collect(),
         })
     }
 }
 
-/// The current tmux server's panes, by pane id.
-struct LivePanes {
-    server: Option<String>,
-    panes: HashMap<String, PaneInfo>,
+/// The running backend instance's terminals, by reference.
+struct LiveTerms {
+    instance: Option<String>,
+    terms: HashMap<String, TermInfo>,
 }
 
-impl LivePanes {
-    /// The worker's pane, unless it is gone or the id belongs to a pane of a
-    /// newer server (ids restart at `%0` with every server).
-    fn get(&self, worker: &Worker) -> Option<&PaneInfo> {
-        if let (Some(theirs), Some(ours)) = (&worker.tmux_server, &self.server)
+impl LiveTerms {
+    /// The worker's terminal, unless it is gone or the reference belongs to
+    /// a newer backend instance (references restart with every instance).
+    fn get(&self, worker: &Worker) -> Option<&TermInfo> {
+        if let (Some(theirs), Some(ours)) = (&worker.term_instance, &self.instance)
             && theirs != ours
         {
             return None;
         }
-        self.panes.get(worker.tmux_pane.as_deref()?)
+        self.terms.get(worker.term.as_deref()?)
     }
 }
 
@@ -1220,19 +1237,19 @@ mod tests {
 
     #[derive(Default)]
     struct FakeMux {
-        panes: RefCell<Vec<PaneInfo>>,
+        terms: RefCell<Vec<TermInfo>>,
         spawned: RefCell<Vec<Spawned>>,
         sent: RefCell<Vec<(String, String)>>,
         fail_spawn: bool,
-        /// Bumped to simulate the tmux server restarting.
+        /// Bumped to simulate the backend restarting.
         server: std::cell::Cell<u32>,
     }
 
     impl Mux for FakeMux {
-        fn spawn(&self, spec: &SpawnSpec<'_>) -> synto_mux::Result<PaneRef> {
+        fn spawn(&self, spec: &SpawnSpec<'_>) -> synto_mux::Result<TermRef> {
             if self.fail_spawn {
                 return Err(MuxError::Failed {
-                    cmd: "tmux new-window".to_owned(),
+                    cmd: "spawn".to_owned(),
                     stderr: "boom".to_owned(),
                 });
             }
@@ -1243,35 +1260,28 @@ mod tests {
                 spec.command.to_owned(),
                 spec.env.to_vec(),
             ));
-            let pane = PaneRef {
-                window: format!("@{n}"),
-                pane: format!("%{n}"),
-            };
-            self.panes.borrow_mut().push(PaneInfo {
-                window: pane.window.clone(),
-                pane: pane.pane.clone(),
+            let term = TermRef::new(format!("%{n}"));
+            self.terms.borrow_mut().push(TermInfo {
+                term: term.clone(),
                 dead: false,
                 current_command: "agent".to_owned(),
             });
-            Ok(pane)
+            Ok(term)
         }
 
-        fn server_id(&self) -> synto_mux::Result<Option<String>> {
+        fn instance(&self) -> synto_mux::Result<Option<String>> {
             Ok(Some(format!("server-{}", self.server.get())))
         }
 
-        fn ensure_window(&self, name: &str, command: &str) -> synto_mux::Result<PaneRef> {
-            // Like tmux: an existing window of that name is reused.
+        fn ensure_term(&self, name: &str, command: &str) -> synto_mux::Result<TermRef> {
+            // An existing terminal of that name is reused.
             if let Some(n) = self
                 .spawned
                 .borrow()
                 .iter()
                 .position(|(existing, ..)| existing == name)
             {
-                return Ok(PaneRef {
-                    window: format!("@{n}"),
-                    pane: format!("%{n}"),
-                });
+                return Ok(TermRef::new(format!("%{n}")));
             }
             self.spawn(&SpawnSpec {
                 name,
@@ -1281,24 +1291,70 @@ mod tests {
             })
         }
 
-        fn panes(&self) -> synto_mux::Result<Vec<PaneInfo>> {
-            Ok(self.panes.borrow().clone())
+        fn terms(&self) -> synto_mux::Result<Vec<TermInfo>> {
+            Ok(self.terms.borrow().clone())
         }
 
-        fn capture(&self, pane: &str, _lines: usize) -> synto_mux::Result<String> {
-            Ok(format!("screen of {pane}"))
+        fn capture(&self, term: &TermRef, _lines: usize) -> synto_mux::Result<String> {
+            Ok(format!("screen of {term}"))
         }
 
-        fn send_text(&self, pane: &PaneRef, text: &str) -> synto_mux::Result<()> {
+        fn send_text(&self, term: &TermRef, text: &str) -> synto_mux::Result<()> {
             self.sent
                 .borrow_mut()
-                .push((pane.pane.clone(), text.to_owned()));
+                .push((term.to_string(), text.to_owned()));
             Ok(())
         }
 
-        fn kill(&self, pane: &PaneRef) -> synto_mux::Result<()> {
-            self.panes.borrow_mut().retain(|p| p.window != pane.window);
+        fn kill(&self, term: &TermRef) -> synto_mux::Result<()> {
+            self.terms.borrow_mut().retain(|info| info.term != *term);
             Ok(())
+        }
+
+        fn new_dashboard(
+            &self,
+            _dir: &Path,
+            _command: &dyn Fn(&str) -> String,
+            _status_line: bool,
+        ) -> synto_mux::Result<String> {
+            Ok("dashboard".to_owned())
+        }
+
+        fn enter_dashboard(&self, _dashboard: &str) -> synto_mux::Result<Option<Command>> {
+            Ok(None)
+        }
+
+        fn close_dashboard(&self, _dashboard: &str) -> synto_mux::Result<()> {
+            Ok(())
+        }
+
+        fn sync_dashboard(
+            &self,
+            _dashboard: &str,
+            _shown: &[TermRef],
+            _hidden: &[TermRef],
+        ) -> synto_mux::Result<()> {
+            Ok(())
+        }
+
+        fn show(&self, _dashboard: &str, _term: &TermRef) -> synto_mux::Result<()> {
+            Ok(())
+        }
+
+        fn set_status(
+            &self,
+            _dashboard: &str,
+            _summary: &synto_mux::Summary,
+        ) -> synto_mux::Result<()> {
+            Ok(())
+        }
+
+        fn back_keys(&self) -> Option<String> {
+            None
+        }
+
+        fn dashboard_visible(&self) -> Option<bool> {
+            None
         }
     }
 
@@ -1378,9 +1434,9 @@ mod tests {
             "--now skips the checkpoint"
         );
 
-        let panes = f.synto.mux.panes.borrow();
+        let panes = f.synto.mux.terms.borrow();
         assert_eq!(
-            panes.iter().map(|p| p.pane.as_str()).collect::<Vec<_>>(),
+            panes.iter().map(|p| p.term.as_str()).collect::<Vec<_>>(),
             ["%1"],
             "old pane killed, new one running"
         );
@@ -1542,7 +1598,7 @@ mod tests {
         let f = fixture();
         let worker = f.synto.new_worker(req("research/a", "claude")).unwrap();
         assert_eq!(worker.status, Status::Starting);
-        assert_eq!(worker.tmux_pane.as_deref(), Some("%0"));
+        assert_eq!(worker.term.as_deref(), Some("%0"));
         assert!(worker.session_id.is_some());
         assert!(worker.dir.ends_with("workers/research-a/work"));
 
@@ -1730,9 +1786,13 @@ mod tests {
         f.synto.new_worker(req("dead", "shell")).unwrap();
         f.synto.new_worker(req("ok", "shell")).unwrap();
         {
-            let mut panes = f.synto.mux.panes.borrow_mut();
-            panes.retain(|p| p.pane != "%0");
-            panes.iter_mut().find(|p| p.pane == "%1").unwrap().dead = true;
+            let mut panes = f.synto.mux.terms.borrow_mut();
+            panes.retain(|p| p.term.as_str() != "%0");
+            panes
+                .iter_mut()
+                .find(|p| p.term.as_str() == "%1")
+                .unwrap()
+                .dead = true;
         }
         let statuses: Vec<_> = f
             .synto
@@ -1762,10 +1822,7 @@ mod tests {
         );
 
         // Resuming a live worker is a no-op.
-        assert_eq!(
-            f.synto.resume("a").unwrap().tmux_pane.as_deref(),
-            Some("%0")
-        );
+        assert_eq!(f.synto.resume("a").unwrap().term.as_deref(), Some("%0"));
 
         f.synto.stop("a").unwrap();
         assert_eq!(f.synto.worker("a").unwrap().status, Status::Killed);
@@ -1773,7 +1830,7 @@ mod tests {
 
         let resumed = f.synto.resume("a").unwrap();
         assert_eq!(resumed.status, Status::Starting);
-        assert_eq!(resumed.tmux_pane.as_deref(), Some("%1"));
+        assert_eq!(resumed.term.as_deref(), Some("%1"));
         let spawned = f.synto.mux.spawned.borrow();
         let command = &spawned[1].2;
         let resume_flag = format!("--resume {}", worker.session_id.unwrap());
@@ -1796,7 +1853,7 @@ mod tests {
             .unwrap();
         assert!(f.synto.store.get_by_handle("a").unwrap().is_none());
         assert!(!Path::new(&worker.worker_dir).exists());
-        assert!(f.synto.mux.panes.borrow().is_empty());
+        assert!(f.synto.mux.terms.borrow().is_empty());
     }
 
     #[test]
@@ -1917,7 +1974,7 @@ mod tests {
             .synto
             .open_editor(&worker, Path::new("/repo dir"))
             .unwrap();
-        assert!(matches!(opened, Opened::Window(_)));
+        assert!(matches!(opened, Opened::Terminal(_)));
         let spawned = f.synto.mux.spawned.borrow();
         let (name, dir, command, _) = spawned.last().unwrap();
         assert_eq!(name, "edit/e");
@@ -1925,7 +1982,7 @@ mod tests {
         assert_eq!(command, "nvim -O '/repo dir'");
         // Not a worker: the editor's window never changes worker state.
         drop(spawned);
-        assert_eq!(f.synto.worker("e").unwrap().tmux_pane, worker.tmux_pane);
+        assert_eq!(f.synto.worker("e").unwrap().term, worker.term);
     }
 
     #[test]
@@ -2020,16 +2077,15 @@ mod tests {
         let old = f.synto.new_worker(req("old", "shell")).unwrap();
         let stopped = f.synto.new_worker(req("stopped", "shell")).unwrap();
         f.synto.stop("stopped").unwrap();
-        assert_eq!(old.tmux_server.as_deref(), Some("server-0"));
+        assert_eq!(old.term_instance.as_deref(), Some("server-0"));
 
         // Reboot: a new server whose first pane reuses the old worker's id.
         f.synto.mux.server.set(1);
         {
-            let mut panes = f.synto.mux.panes.borrow_mut();
+            let mut panes = f.synto.mux.terms.borrow_mut();
             panes.clear();
-            panes.push(PaneInfo {
-                window: "@0".to_owned(),
-                pane: old.tmux_pane.clone().unwrap(),
+            panes.push(TermInfo {
+                term: TermRef::new(old.term.clone().unwrap()),
                 dead: false,
                 current_command: "synto".to_owned(),
             });
@@ -2038,7 +2094,7 @@ mod tests {
         assert_eq!(f.synto.worker("old").unwrap().status, Status::Killed);
         assert!(
             f.synto
-                .pane(&f.synto.worker("old").unwrap())
+                .term(&f.synto.worker("old").unwrap())
                 .unwrap()
                 .is_none()
         );
@@ -2052,7 +2108,7 @@ mod tests {
         );
         let worker = resumed[0].1.as_ref().unwrap();
         assert_eq!(worker.status, Status::Running);
-        assert_eq!(worker.tmux_server.as_deref(), Some("server-1"));
+        assert_eq!(worker.term_instance.as_deref(), Some("server-1"));
         assert_eq!(f.synto.worker("stopped").unwrap().status, Status::Killed);
         assert!(f.synto.resume_lost(None).unwrap().is_empty());
         assert_eq!(stopped.handle, "stopped");

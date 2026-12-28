@@ -115,35 +115,6 @@ pub fn age(since_ms: i64) -> String {
     }
 }
 
-/// The summary that starts a view's status line, before the key back:
-/// `◉ 2 need you · ● 3 running · ○ 1 idle │ `, in tmux style markup. Empty
-/// when nothing is live.
-pub fn status_text(statuses: &[Status]) -> String {
-    let count = |wanted: &[Status]| {
-        statuses
-            .iter()
-            .filter(|status| wanted.contains(status))
-            .count()
-    };
-    let mut parts = Vec::new();
-    let waiting = count(&[Status::Waiting]);
-    if waiting > 0 {
-        parts.push(format!("#[fg=yellow,bold]◉ {waiting} need you#[default]"));
-    }
-    let running = count(&[Status::Running, Status::Starting]);
-    if running > 0 {
-        parts.push(format!("● {running} running"));
-    }
-    let idle = count(&[Status::Idle]);
-    if idle > 0 {
-        parts.push(format!("○ {idle} idle"));
-    }
-    if parts.is_empty() {
-        return String::new();
-    }
-    format!("{} │ ", parts.join(" · "))
-}
-
 pub fn worker_json(worker: &Worker) -> Value {
     json!({
         "id": worker.id,
@@ -172,22 +143,6 @@ pub fn worker_json(worker: &Worker) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn status_text_counts_what_needs_attention() {
-        let statuses = [
-            Status::Waiting,
-            Status::Running,
-            Status::Starting,
-            Status::Idle,
-            Status::Exited,
-        ];
-        assert_eq!(
-            status_text(&statuses),
-            "#[fg=yellow,bold]◉ 1 need you#[default] · ● 2 running · ○ 1 idle │ "
-        );
-        assert_eq!(status_text(&[Status::Exited]), "");
-    }
 
     #[test]
     fn token_counts_are_compact() {
@@ -235,9 +190,8 @@ mod tests {
             repo: None,
             branch: None,
             base_ref: None,
-            tmux_window: None,
-            tmux_pane: None,
-            tmux_server: None,
+            term: None,
+            term_instance: None,
             status: Status::Running,
             exit_code: None,
             session_id: None,

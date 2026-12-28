@@ -24,7 +24,7 @@ use synto_core::ops::{Opened, RemoveOptions};
 use synto_core::shell::quote;
 use synto_core::worktree::Changes;
 use synto_core::{NewWorkerRequest, SessionChoice, Synto};
-use synto_mux::PaneRef;
+use synto_mux::{Mux, TermRef};
 use synto_store::{Event as WorkerEvent, Pr, SessionInfo, Worker};
 
 use self::input::Input;
@@ -41,16 +41,15 @@ const WHEEL_LINES: usize = 3;
 
 /// Opens a dashboard on `session` (`synto attach`) or, with `None`, on a new
 /// session that exists once its first worker starts (`synto`), and takes
-/// this terminal there, showing worker `jump` if given.
-///
-/// Each dashboard is a tmux session of its own: the dashboard runs in its
-/// first window, and its workers' windows are linked in next to it.
+/// this terminal there, showing worker `jump` if given. The backend decides
+/// what a dashboard is (for tmux, a session of its own with the dashboard in
+/// its first window).
 pub fn launch(synto: &Synto, session: Option<String>, jump: Option<&str>) -> anyhow::Result<()> {
     let exe = std::env::current_exe()?.canonicalize()?;
     let dir = std::env::current_dir()?;
     let command = |name: &str| {
         let mut line = format!(
-            "SYNTO_HOME={} {} dashboard --tmux {}",
+            "SYNTO_HOME={} {} dashboard --id {}",
             quote(&synto.home.root().to_string_lossy()),
             quote(&exe.to_string_lossy()),
             quote(name)
@@ -61,18 +60,10 @@ pub fn launch(synto: &Synto, session: Option<String>, jump: Option<&str>) -> any
         if let Some(worker) = jump {
             line.push_str(&format!(" --jump {}", quote(worker)));
         }
-        // However the dashboard ends, its session goes with it; the workers'
-        // windows live on in synto's session. A client that switched here
-        // from inside tmux goes back to its own session first (otherwise
-        // tmux detaches it).
-        line.push_str(&format!(
-            "; tmux switch-client -l 2>/dev/null; tmux kill-session -t {}",
-            quote(&format!("={name}:"))
-        ));
         line
     };
     let mux = &synto.mux;
-    let name = mux.new_dashboard(&dir, command, synto.config.tmux.status_line)?;
+    let name = mux.new_dashboard(&dir, &command, synto.config.status_line)?;
     let attach = match mux.enter_dashboard(&name) {
         Ok(attach) => attach,
         Err(err) => {
@@ -84,14 +75,14 @@ pub fn launch(synto: &Synto, session: Option<String>, jump: Option<&str>) -> any
         let status = attach.status()?;
         if !status.success() {
             let _ = mux.close_dashboard(&name);
-            anyhow::bail!("tmux attach failed ({status})");
+            anyhow::bail!("opening the dashboard failed ({status})");
         }
     }
     Ok(())
 }
 
 /// `synto dashboard`: runs the dashboard in the current terminal, which is
-/// the first window of tmux session `dashboard` ([`launch`]), then shows
+/// dashboard `dashboard` the backend started ([`launch`]), then shows
 /// worker `jump` if given.
 pub fn run(
     synto: &Synto,
@@ -181,7 +172,7 @@ fn handle_event(app: &mut App<'_>, event: Event) -> bool {
 pub enum Action {
     None,
     Quit,
-    Attach(PaneRef),
+    Attach(TermRef),
 }
 
 pub enum Mode {
@@ -275,8 +266,8 @@ pub struct App<'a> {
     pub prs: HashMap<i64, Vec<Pr>>,
     /// Git state of each worker's worktree.
     pub git: HashMap<i64, Changes>,
-    /// The keys back to the dashboard from a worker's window, with the
-    /// user's tmux prefix and window numbering.
+    /// The keys back to the dashboard from a worker's terminal, as the
+    /// backend reports them.
     pub back_keys: String,
     loader: Loader,
     /// The selection the loader was last told about.
@@ -302,7 +293,7 @@ impl<'a> App<'a> {
             stats: HashMap::new(),
             prs: HashMap::new(),
             git: HashMap::new(),
-            back_keys: "your tmux prefix, then the dashboard's window number".to_owned(),
+            back_keys: "the dashboard's key".to_owned(),
             loader,
             told_selection: None,
             needs_draw: true,
@@ -319,7 +310,7 @@ impl<'a> App<'a> {
     fn jump(&mut self, key: &str) {
         let pane = self.synto.worker(key).and_then(|worker| {
             self.select_id(worker.id);
-            self.synto.pane(&worker)
+            self.synto.term(&worker)
         });
         match pane {
             Ok(Some(pane)) => self.loader.show(pane),
@@ -642,7 +633,7 @@ impl<'a> App<'a> {
 
     fn on_worker_key(&mut self, key: KeyEvent, worker: Worker) -> Action {
         match key.code {
-            KeyCode::Enter => match self.synto.pane(&worker) {
+            KeyCode::Enter => match self.synto.term(&worker) {
                 Ok(Some(pane)) => return Action::Attach(pane),
                 Ok(None) => self.error(format!(
                     "`{}` has no pane; press r to resume",
@@ -660,7 +651,7 @@ impl<'a> App<'a> {
             KeyCode::Char('o') => {
                 let dir = self.editor_dir(&worker);
                 match self.synto.open_editor(&worker, &dir) {
-                    Ok(Opened::Window(pane)) => return Action::Attach(pane),
+                    Ok(Opened::Terminal(term)) => return Action::Attach(term),
                     Ok(Opened::Background) => {
                         let (editor, _) = self.synto.config.editor.resolve();
                         self.info(format!("opened {} in {editor}", dir.display()));
@@ -699,7 +690,7 @@ impl<'a> App<'a> {
             }
             KeyCode::Char('r') => {
                 match self.synto.resume(&worker.handle) {
-                    Ok(resumed) if resumed.tmux_pane == worker.tmux_pane => {
+                    Ok(resumed) if resumed.term == worker.term => {
                         self.info(format!("`{}` is already running", worker.name()))
                     }
                     Ok(_) => self.info(format!("resumed `{}`", worker.name())),

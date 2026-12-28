@@ -161,7 +161,7 @@ fn draw_list(frame: &mut Frame<'_>, area: Rect, app: &App<'_>) {
         let mut text = format!(
             "No workers yet.\n\n\
              Press n, type what an agent should do, press enter.\n\
-             It gets its own git worktree and its own tmux window.\n\n\
+             It gets its own git worktree and its own terminal.\n\n\
              enter jumps into a worker; {} comes back.\n\
              Agents keep running when you quit or close the terminal;\n\
              `synto attach` reopens the session.\n\n\
@@ -541,7 +541,7 @@ e       rename the worker (display name only)
 r       refresh a live Claude worker: it updates its notes, then continues in a
         fresh conversation primed with them (⚠ marks heavy conversations);
         on a stopped worker, resume its conversation in a new pane
-R       resume this session's workers lost when tmux went away (crash, reboot)
+R       resume this session's workers lost in a crash or reboot
 x       stop: kill the pane, keep dir / worktree / history
 d       diff of the worker's worktree since it started
 D       remove: pane, worktree, worker dir and history (branch kept)
@@ -550,15 +550,15 @@ j k     move · g G top / bottom
 PgUp    scroll the screen pane back (also PgDn, Ctrl-u/d, mouse wheel);
         it pauses while scrolled and follows live again at the bottom
 In text boxes: ←/→ move, Option-←/→ by word, Home/End or Ctrl-A/E, Ctrl-W/U/K delete.
-q       quit (agents keep running in tmux)
+q       quit (agents keep running)
 
 Statuses: ● running  ◉ waiting for you  ○ idle  ◌ starting  ✓ exited  ✗ killed
 ±N: files with uncommitted changes in the worker's worktree
 Claude workers report status through hooks (or, if those never run, their
 transcript); other agents show running until they exit (the screen line shows when output last changed).
 
-Inside a worker's window, tmux's status line shows who needs you and the
-key back here ([tmux] status_line in config.toml). Every `synto` is its own
+Inside a worker's window, the status line shows who needs you and the
+key back here (status_line in config.toml). Every `synto` is its own
 dashboard; several can show the same session.
 
 Sessions: `synto` starts a new one, `synto attach [NAME]` reopens one, `synto ls` lists them.

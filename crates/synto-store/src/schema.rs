@@ -5,7 +5,7 @@ pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE workers (
     -- Internal identity; AUTOINCREMENT so ids (and handles) are never reused.
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
-    -- Stable, filesystem-safe name used for paths, branches and tmux windows.
+    -- Stable, filesystem-safe name used for paths, branches and terminals.
     handle           TEXT NOT NULL UNIQUE,
     -- Editable display name.
     title            TEXT,
@@ -20,11 +20,13 @@ CREATE TABLE workers (
     repo             TEXT,
     branch           TEXT,
     base_ref         TEXT,
-    tmux_window      TEXT,
-    tmux_pane        TEXT,
-    -- The tmux server the pane belongs to: pane ids restart at `%0` with
-    -- every server, so after a reboot an old id can name an unrelated pane.
-    tmux_server      TEXT,
+    -- The terminal the agent runs in, as the terminal backend names it
+    -- (opaque to everything else).
+    term             TEXT,
+    -- The backend instance the terminal belongs to: references restart with
+    -- every instance (e.g. a tmux server), so after a reboot an old one can
+    -- name an unrelated terminal.
+    term_instance    TEXT,
     status           TEXT NOT NULL,
     exit_code        INTEGER,
     session_id       TEXT,
@@ -70,4 +72,4 @@ CREATE INDEX prs_worker ON prs(worker_id);
 "#;
 
 /// Recorded in `PRAGMA user_version`. Bump it whenever [`SCHEMA`] changes.
-pub(crate) const SCHEMA_VERSION: i64 = 8;
+pub(crate) const SCHEMA_VERSION: i64 = 9;
