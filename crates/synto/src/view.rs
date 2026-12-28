@@ -12,7 +12,7 @@ pub fn tree(workers: &[Worker]) -> Vec<(usize, &Worker)> {
     let ids: HashSet<i64> = workers.iter().map(|t| t.id).collect();
     let mut children: HashMap<Option<i64>, Vec<&Worker>> = HashMap::new();
     for worker in workers {
-        // Orphans (parent removed) are shown at the top level.
+        // A worker whose parent isn't in `workers` is shown at the top level.
         let parent = worker.parent_id.filter(|parent| ids.contains(parent));
         children.entry(parent).or_default().push(worker);
     }

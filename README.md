@@ -74,7 +74,7 @@ its code in its own git worktree.
 **Delegation.** `synto new` run inside a worker makes the new worker its child, in the same
 session. Claude workers are told how: fan work out, `synto wait` for it, read
 `$(synto path <child> --outputs)`. `[limits]` in the config caps depth, children and running
-workers.
+workers. Removing a worker keeps its children: they move up to its parent, or to the top level.
 
 **Long-lived workers.** Each Claude worker keeps running notes in `notes.md`: findings,
 decisions, open questions, next steps. When its conversation grows heavy, the list flags it `⚠`,

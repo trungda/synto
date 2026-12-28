@@ -205,7 +205,10 @@ impl<M: Mux> Synto<M> {
         };
         self.check_depth(parent.as_ref())?;
         let repo = match &req.repo {
-            Some(repo) => Some(worktree::repo_root(repo)?),
+            Some(path) => Some(Repo {
+                checkout: worktree::repo_root(path)?,
+                main: worktree::main_root(path)?,
+            }),
             None => None,
         };
 
@@ -221,7 +224,7 @@ impl<M: Mux> Synto<M> {
             .project
             .clone()
             .or_else(|| parent.as_ref().and_then(|p| p.project.clone()))
-            .or_else(|| repo.as_deref().map(dir_name));
+            .or_else(|| repo.as_ref().map(|repo| dir_name(&repo.main)));
         let session_id = (agent.kind == AgentKind::Claude && agent.session_id)
             .then(|| uuid::Uuid::new_v4().to_string());
         // Children always join their parent's session, so a delegating
@@ -252,7 +255,7 @@ impl<M: Mux> Synto<M> {
         })?;
 
         let mut created = Created::default();
-        let result = self.create(&worker, &req, repo.as_deref(), &agent, &mut created);
+        let result = self.create(&worker, &req, repo.as_ref(), &agent, &mut created);
         if result.is_err() {
             created.undo();
             let _ = self.store.delete_worker(worker.id);
@@ -264,7 +267,7 @@ impl<M: Mux> Synto<M> {
         &self,
         worker: &Worker,
         req: &NewWorkerRequest,
-        repo: Option<&Path>,
+        repo: Option<&Repo>,
         agent: &AgentConfig,
         created: &mut Created,
     ) -> Result<Worker> {
@@ -280,22 +283,22 @@ impl<M: Mux> Synto<M> {
         created.worker_dir = Some(worker_dir.clone());
 
         let location = match repo {
-            Some(root) => {
-                let base = worktree::resolve(root, req.base.as_deref().unwrap_or("HEAD"))?;
+            Some(Repo { checkout, main }) => {
+                let base = worktree::resolve(checkout, req.base.as_deref().unwrap_or("HEAD"))?;
                 let branch = req
                     .branch
                     .clone()
                     .unwrap_or_else(|| format!("synto/{}", worker.handle));
-                let path = self.home.worktree(&dir_name(root), &worker.handle);
+                let path = self.home.worktree(&dir_name(main), &worker.handle);
                 if let Some(parent) = path.parent() {
                     create_dir(parent)?;
                 }
-                worktree::add(root, &path, &branch, &base)?;
-                created.worktree = Some((root.to_path_buf(), path.clone(), branch.clone()));
+                worktree::add(main, &path, &branch, &base)?;
+                created.worktree = Some((main.clone(), path.clone(), branch.clone()));
                 Location {
                     dir: path_string(&path),
                     worker_dir: path_string(&worker_dir),
-                    repo: Some(path_string(root)),
+                    repo: Some(path_string(main)),
                     branch: Some(branch),
                     base_ref: Some(base),
                 }
@@ -911,6 +914,7 @@ impl<M: Mux> Synto<M> {
     }
 
     /// Deletes the worker: pane, worktree, synto's worker directory and its row.
+    /// Its children stay, and move up to its parent.
     pub fn remove(&self, key: &str, opts: RemoveOptions) -> Result<()> {
         let worker = self.worker(key)?;
         let term = self.term(&worker)?;
@@ -982,6 +986,16 @@ impl LiveTerms {
         }
         self.terms.get(worker.term.as_deref()?)
     }
+}
+
+/// Where a new worker's worktree comes from.
+struct Repo {
+    /// The checkout asked for, which `HEAD` is resolved in. For a worker's
+    /// child that is usually the parent's worktree.
+    checkout: PathBuf,
+    /// The repository's main worktree. Workers record this one: the checkout
+    /// goes away when the parent is removed.
+    main: PathBuf,
 }
 
 /// Files and worktrees created so far by `new_worker`, undone if it fails.
@@ -1892,6 +1906,57 @@ mod tests {
             .unwrap();
         assert!(!dir.exists());
         assert!(worktree::resolve(repo.path(), "synto/feat/x").is_err());
+    }
+
+    #[test]
+    fn child_worktree_outlives_its_parent() {
+        let repo = temp_repo();
+        let f = fixture();
+        let parent = f
+            .synto
+            .new_worker(NewWorkerRequest {
+                repo: Some(repo.path().to_path_buf()),
+                ..req("parent", "shell")
+            })
+            .unwrap();
+        let parent_dir = PathBuf::from(&parent.dir);
+        std::fs::write(parent_dir.join("a.txt"), "parent\n").unwrap();
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&parent_dir)
+                .args(["commit", "-q", "-am", "parent"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // As when an agent runs `synto new` in its own worktree.
+        let child = f
+            .synto
+            .new_worker(NewWorkerRequest {
+                repo: Some(parent_dir.clone()),
+                parent: Some("parent".to_owned()),
+                ..req("child", "shell")
+            })
+            .unwrap();
+        assert_eq!(child.repo, parent.repo);
+        let child_dir = Path::new(&child.dir);
+        assert_eq!(
+            std::fs::read_to_string(child_dir.join("a.txt")).unwrap(),
+            "parent\n",
+            "starts from the parent's HEAD"
+        );
+
+        let opts = RemoveOptions {
+            force: true,
+            delete_branch: true,
+        };
+        f.synto.remove("parent", opts).unwrap();
+        assert!(!parent_dir.exists());
+        f.synto.remove("child", opts).unwrap();
+        assert!(!child_dir.exists());
+        assert!(worktree::resolve(repo.path(), "synto/child").is_err());
     }
 
     #[test]

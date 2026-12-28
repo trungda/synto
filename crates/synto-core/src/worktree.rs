@@ -24,9 +24,22 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
         .to_owned())
 }
 
-/// Top-level directory of the repository containing `path`.
+/// Top-level directory of the checkout containing `path`: in a linked worktree,
+/// that worktree, not the repository it belongs to (see [`main_root`]).
 pub fn repo_root(path: &Path) -> Result<PathBuf> {
     git(path, &["rev-parse", "--show-toplevel"]).map(PathBuf::from)
+}
+
+/// The main worktree of the repository containing `path`, which outlives any
+/// linked worktree `path` may be in.
+pub fn main_root(path: &Path) -> Result<PathBuf> {
+    // Git always lists the main worktree first.
+    let list = git(path, &["worktree", "list", "--porcelain"])?;
+    list.lines()
+        .next()
+        .and_then(|line| line.strip_prefix("worktree "))
+        .map(PathBuf::from)
+        .ok_or_else(|| Error::Git(format!("no main worktree for {}", path.display())))
 }
 
 /// Branch checked out in `dir`, or `None` on a detached HEAD.

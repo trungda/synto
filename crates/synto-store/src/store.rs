@@ -1,7 +1,9 @@
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+};
 
 use crate::model::{Caps, Event, HandleSpec, Location, NewWorker, Pr, SessionInfo, Status, Worker};
 use crate::schema::{SCHEMA, SCHEMA_VERSION};
@@ -443,10 +445,17 @@ impl Store {
         Ok(prs)
     }
 
+    /// Deletes the worker's row and history. Its children move up to its
+    /// parent, or to the top level if it had none.
     pub fn delete_worker(&self, id: i64) -> Result<()> {
-        let changed = self
-            .conn
-            .execute("DELETE FROM workers WHERE id = ?1", [id])?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE workers SET parent_id = (SELECT parent_id FROM workers WHERE id = ?1) \
+             WHERE parent_id = ?1",
+            [id],
+        )?;
+        let changed = tx.execute("DELETE FROM workers WHERE id = ?1", [id])?;
+        tx.commit()?;
         if changed == 0 {
             return Err(StoreError::WorkerNotFound(id.to_string()));
         }
@@ -580,6 +589,35 @@ mod tests {
         assert_eq!(store.sessions().unwrap().len(), 1);
         let d = store.insert_worker(&in_session(None)).unwrap();
         assert_eq!(d.session, "0");
+    }
+
+    #[test]
+    fn children_of_a_deleted_worker_move_up_to_its_parent() {
+        let store = Store::open_in_memory().unwrap();
+        let add = |parent_id| {
+            store
+                .insert_worker(&NewWorker {
+                    parent_id,
+                    ..new_worker("w")
+                })
+                .unwrap()
+                .id
+        };
+        let top = add(None);
+        let middle = add(Some(top));
+        let lower = add(Some(middle));
+        let leaves = [add(Some(lower)), add(Some(lower))];
+        let parent = |id| store.get_worker(id).unwrap().unwrap().parent_id;
+
+        store.delete_worker(middle).unwrap();
+        assert_eq!(parent(lower), Some(top));
+        assert_eq!(leaves.map(parent), [Some(lower); 2], "only children move");
+
+        store.delete_worker(lower).unwrap();
+        assert_eq!(leaves.map(parent), [Some(top); 2]);
+
+        store.delete_worker(top).unwrap();
+        assert_eq!(leaves.map(parent), [None; 2]);
     }
 
     #[test]
