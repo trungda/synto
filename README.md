@@ -315,6 +315,30 @@ joins the most recently active session unless given `--session`.
 
 ## Roadmap
 
+synto is an agent runtime: its basic unit is the agent (identity, lifecycle, state,
+relationships, events), and a terminal is one way to look at it. tmux is the first backend, not a
+dependency: only `synto-mux/src/tmux.rs` knows about it, and everything else goes through the
+`Mux` trait.
+
+1. **Runtime core**, the same on every backend:
+   - `synto done`: a worker says it has finished and hands back a result, instead of synto
+     guessing from an idle prompt.
+   - Budgets (tokens, time) per worker and per tree of workers.
+   - Restart policies, so a supervisor can bring a crashed worker back.
+   - `synto wait --any`, to act on whichever child finishes first.
+   - Agent specs: a file that describes a worker (agent, prompt, limits) so it can be started
+     again or shared.
+2. **Headless agents** (`claude -p`, SDK agents, scripts) through a process backend: no terminal,
+   output to a log, the same worker tree and status. Each worker picks its backend.
+3. **A live terminal inside the dashboard** (via tmux control mode): watch and type into a worker
+   without leaving the list.
+4. **A PTY backend** where synto holds each agent's terminal itself (one small process per
+   worker), when replay, status for any agent from terminal signals, remote clients or Windows
+   need it. Other hosts can plug in the same way, e.g. [Rex](https://flaviocopes.com/rex/) once
+   its CLI is stable.
+
+Alongside:
+
 - **More agents, first-class:** Codex, Gemini CLI, opencode. Each needs a live status signal
   (hooks where the agent has them), exact resume, and synto's delegation instructions; the core
   is agent-agnostic already.
@@ -323,11 +347,6 @@ joins the most recently active session unless given `--session`.
   phone.
 - **Notifications** when a worker needs you.
 - **Port and environment isolation** between workers.
-- **A [Rex](https://flaviocopes.com/rex/) backend.** Only tmux is supported today; the `Mux` trait
-  in `synto-mux` is where another backend goes. Rex's CLI (`rex new`, `send`, `capture`, `wait`,
-  with `--json`) maps onto `Mux`, so synto would keep the worker layer (worktrees, limits, child
-  workers, PRs) and Rex would host the panes. Waiting on a Linux desktop client and a stable CLI
-  (Rex is closed source and in preview).
 - Recipes (design → approve → implement → review; research fan-out and synthesis), sub-agent
   rows in the worker tree with a transcript viewer, a project knowledge base.
 
